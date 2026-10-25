@@ -412,19 +412,228 @@ bool espSdrAcquireBurst(uint32_t* out, size_t n, uint8_t clockIdx, uint32_t* ela
     return true;
 }
 
-#else  // SIGNALHOUND_S3 -- stubs so rfTask + main.cpp link; synthetic frames.
+#else  // ==================== SIGNALHOUND_S3 ====================
+// ESP32-S3 debug-path RX driver.
+//
+// Register sequence transcribed from esp-sdr's
+//   main/targets/esp32s3/receiver.c  ->  prepare_rx() + capture()
+// the same way the classic path above was lifted from targets/esp32.
+// We take only the register ritual, not esp-sdr's 25-header framework
+// (burst_serial / rx_tuning / rx_lo / ring_capture / ...), and we skip its
+// SIMD assembly + esp-dsp FFT entirely -- Signalhound runs its own FFT on
+// the UI side, so none of that is needed and none of it would survive
+// PlatformIO ignoring esp-sdr's IDF linker.lf fragment.
+//
+// Differences from the classic ESP32 path that matter:
+//   * DUMP control register is 0x60033d5c (on classic, 0x60033d90 was CTRL;
+//     here 0x60033d90 is the four-lane pack/AGC config instead).
+//   * There is a separate SRAM *owner* register at 0x600c101c. Its low
+//     nibble must be set to 4 to hand the bank to the dump engine, and
+//     restored afterwards or Wi-Fi chokes.
+//   * The capture ring lives at 0x3fcd0000 (classic: 0x3ffe8000).
+//   * Sentinel pattern is 0xa5a0055a (classic: 0xa55aa55a).
+// Unchanged: BIT(31) enable, BIT(19) one-shot trigger, BIT(18) done, and
+// the 20-bit packed sample format (10-bit I in 0..9, 10-bit Q in 10..19).
 #include "esp_sdr.h"
-bool espSdrBegin() { return false; }
-uint8_t espSdrGainMax() { return 0; }
-bool espSdrReady() { return false; }
-bool espSdrAcquireBurst(uint32_t*, size_t, uint8_t, uint32_t*) { return false; }
-bool espSdrSetChannel(uint8_t) { return false; }
-uint32_t espSdrFreqMHz() { return 2412; }
+#include <Arduino.h>
+#include <string.h>
+
+extern "C" {
+#include "esp_wifi.h"
+#include "esp_event.h"
+#include "esp_timer.h"
+#include "esp_rom_sys.h"
+#include "nvs_flash.h"
+#include "soc/soc.h"
+// ROM symbols, all verified present in
+// framework-arduinoespressif32/tools/sdk/esp32s3/ld/esp32s3.rom.ld:
+//   rom_pbus_workmode 0x40005e2c   rom_pbus_xpd_rx_on  0x40005e44
+//   rom_pbus_xpd_tx_off 0x40005e50 rom_set_rxclk_en    0x40005f10
+//   rom_pbus_set_rxgain 0x40005e20
+void rom_pbus_workmode(void);
+void rom_pbus_xpd_tx_off(void);
+void rom_pbus_xpd_rx_on(int);
+void rom_set_rxclk_en(int);
+void rom_pbus_set_rxgain(int);
+}
+
+// --- S3 register map (from receiver.c) --------------------------------------
+static constexpr uint32_t S3_DUMP_CTRL  = 0x60033d5cu;   // enable/trigger/done
+static constexpr uint32_t S3_DUMP_PACK  = 0x60033d90u;   // byte-lane + AGC cfg
+static constexpr uint32_t S3_SRAM_OWNER = 0x600c101cu;   // bank arbitration
+static constexpr uint32_t S3_SENTINEL   = 0xa5a0055au;
+static uint32_t* const    S3_IQ_BUFFER  = (uint32_t*)0x3fcd0000u;
+
+// 64 KB aperture / 4 bytes per word. Matches the classic path's bound.
+static constexpr unsigned S3_CAPACITY    = 16384u;
+static constexpr unsigned S3_MAX_SAMPLES = S3_CAPACITY - 4;
+
+static bool     g_s3Ready   = false;
+static bool     g_s3RxPrep  = false;
+static uint8_t  g_s3Chan    = 1;
+static bool     g_s3AgcOn   = true;
+static uint8_t  g_s3Gain    = 0;
+
+static bool s3OkOrLog(const char* what, esp_err_t e) {
+    if (e == ESP_OK) return true;
+    Serial.printf("[sdr-s3] %s failed: %d\n", what, (int)e);
+    return false;
+}
+
+// receiver.c prepare_rx(), default rx_prep==3 branch. Its s3_tune() /
+// gain_apply() / rx_lo_select() come from esp-sdr's own tuning framework;
+// we substitute esp_wifi_set_channel (what the classic port does too) and
+// leave the LO on the channel the Wi-Fi stack picked.
+static void s3PrepareRx() {
+    if (g_s3RxPrep) return;
+    rom_pbus_workmode();
+    rom_pbus_xpd_tx_off();
+    rom_pbus_xpd_rx_on(1);
+    rom_set_rxclk_en(1);
+    esp_rom_delay_us(3000);          // receiver.c settles 3 ms before capture
+    g_s3RxPrep = true;
+}
+
+bool espSdrBegin() {
+    Serial.println("[sdr-s3] espSdrBegin: starting");
+    esp_err_t e = nvs_flash_init();
+    if (e == ESP_ERR_NVS_NO_FREE_PAGES || e == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        nvs_flash_erase();
+        e = nvs_flash_init();
+    }
+    if (!s3OkOrLog("nvs_flash_init", e)) return false;
+
+    e = esp_event_loop_create_default();
+    if (e != ESP_OK && e != ESP_ERR_INVALID_STATE) {
+        s3OkOrLog("esp_event_loop_create_default", e);
+        return false;
+    }
+
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    if (!s3OkOrLog("esp_wifi_init",            esp_wifi_init(&cfg)))                    return false;
+    if (!s3OkOrLog("esp_wifi_set_storage",     esp_wifi_set_storage(WIFI_STORAGE_RAM)))  return false;
+    if (!s3OkOrLog("esp_wifi_set_mode(NULL)",  esp_wifi_set_mode(WIFI_MODE_NULL)))       return false;
+    if (!s3OkOrLog("esp_wifi_start",           esp_wifi_start()))                        return false;
+    if (!s3OkOrLog("esp_wifi_set_ps(NONE)",    esp_wifi_set_ps(WIFI_PS_NONE)))           return false;
+    if (!s3OkOrLog("esp_wifi_set_promiscuous", esp_wifi_set_promiscuous(true)))          return false;
+    if (!s3OkOrLog("esp_wifi_set_channel",
+                   esp_wifi_set_channel(g_s3Chan, WIFI_SECOND_CHAN_NONE)))               return false;
+
+    s3PrepareRx();
+    g_s3Ready = true;
+    Serial.printf("[sdr-s3] READY (ch %u, ring 0x%08lx)\n",
+                  (unsigned)g_s3Chan, (unsigned long)(uintptr_t)S3_IQ_BUFFER);
+    return true;
+}
+
+// The S3's gain ceiling is not exposed through a documented register the way
+// classic's RX_GAIN(0x3ff5c02c) bits 8..14 are; esp-sdr reads it through its
+// own burst_gain framework. Report the classic ceiling so the UI has a sane
+// range, and treat it as unverified until measured on hardware.
+uint8_t espSdrGainMax() { return 72; }
+bool    espSdrReady()   { return g_s3Ready; }
+
+bool espSdrAcquireBurst(uint32_t* out, size_t n, uint8_t clockIdx, uint32_t* elapsedUs) {
+    if (!g_s3Ready) return false;
+    if (n < 64 || n > S3_MAX_SAMPLES || clockIdx > 2 || !out) {
+        Serial.printf("[sdr-s3] acquire: bad args n=%u clk=%u\n",
+                      (unsigned)n, (unsigned)clockIdx);
+        return false;
+    }
+    s3PrepareRx();
+
+    // Prime only the n words the hardware will overwrite. receiver.c primes
+    // the whole aperture as a short-write diagnostic, but under Arduino that
+    // region is not carved out of heap (no SOC_RESERVE_MEMORY_REGION), so a
+    // full 64 KB write would stomp memory Wi-Fi is using -- same reasoning as
+    // the classic path above.
+    for (unsigned j = 0; j < n; j++) S3_IQ_BUFFER[j] = S3_SENTINEL;
+
+    uint32_t owner = REG_READ(S3_SRAM_OWNER);
+    int64_t  t0    = esp_timer_get_time();
+
+    REG_WRITE(S3_DUMP_CTRL, 0);
+    // Four distinct byte lanes + AGC field, rx_pack=0 / rx_agc=0:
+    //   0 | 1<<6 | 2<<12 | 3<<18  ==  0x000c2040
+    REG_WRITE(S3_DUMP_PACK, 0u | (1u << 6) | (2u << 12) | (3u << 18));
+    REG_WRITE(S3_SRAM_OWNER, (owner & ~15u) | 4u);
+
+    // Rate bits per receiver.c: bit15 halves 80 -> 40 MS/s, bit16 selects the
+    // 16 MS/s hardware path, neither = native 80 MS/s. Mapped onto the same
+    // clockIdx the classic path uses (0 = 16, 1 = 80, 2 = 40).
+    uint32_t rateBits = (clockIdx == 0) ? (1u << 16)
+                      : (clockIdx == 2) ? (1u << 15)
+                                        : 0u;
+    uint32_t ctrl = 0x80000000u | rateBits | (uint32_t)n;
+
+    REG_WRITE(S3_DUMP_CTRL, ctrl);
+    REG_WRITE(S3_DUMP_CTRL, ctrl | (1u << 19));   // one-shot trigger
+    REG_WRITE(S3_DUMP_CTRL, ctrl);
+
+    while (!(REG_READ(S3_DUMP_CTRL) & (1u << 18))
+           && esp_timer_get_time() - t0 < 20000) {}
+    bool     done    = (REG_READ(S3_DUMP_CTRL) & (1u << 18)) != 0;
+    uint32_t elapsed = (uint32_t)(esp_timer_get_time() - t0);
+
+    REG_WRITE(S3_DUMP_CTRL, 0);
+    REG_WRITE(S3_SRAM_OWNER, owner);              // hand the bank back
+
+    if (!done) {
+        Serial.printf("[sdr-s3] acquire TIMEOUT elapsed=%luus\n",
+                      (unsigned long)elapsed);
+        return false;
+    }
+    // S3 has no equivalent of classic's DUMP_STATUS word count, so the
+    // sentinel sweep is how receiver.c detects a short write.
+    for (unsigned j = 0; j < n; j++) {
+        if (S3_IQ_BUFFER[j] == S3_SENTINEL) {
+            Serial.printf("[sdr-s3] acquire SHORT at word %u\n", j);
+            return false;
+        }
+    }
+
+    memcpy(out, S3_IQ_BUFFER, n * sizeof(uint32_t));
+    if (elapsedUs) *elapsedUs = elapsed;
+    return true;
+}
+
+bool espSdrSetChannel(uint8_t ch) {
+    if (ch < 1 || ch > 14) return false;
+    if (!s3OkOrLog("esp_wifi_set_channel",
+                   esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE))) return false;
+    g_s3Chan   = ch;
+    g_s3RxPrep = false;      // re-run the pbus/clock ritual after a retune
+    s3PrepareRx();
+    return true;
+}
+
+uint32_t espSdrFreqMHz() {
+    return (g_s3Chan == 14) ? 2484u : (2407u + (uint32_t)g_s3Chan * 5u);
+}
+
+// --- Gain: manual path only, via ROM. AGC-vs-manual arbitration on S3 goes
+// through esp-sdr's burst_gain framework which we did not port, so AGC here
+// just records intent and leaves the chip in its default (AGC on) state.
+bool espSdrSetAgc(bool on) {
+    g_s3AgcOn = on;
+    if (!on) rom_pbus_set_rxgain((int)g_s3Gain);
+    return true;
+}
+bool espSdrSetGain(uint8_t gain) {
+    if (gain > 72) return false;
+    g_s3Gain  = gain;
+    g_s3AgcOn = false;
+    rom_pbus_set_rxgain((int)gain);
+    return true;
+}
+bool    espSdrAgc()  { return g_s3AgcOn; }
+uint8_t espSdrGain() { return g_s3Gain; }
+
+// --- TX: Phase 2b. Classic's cert_test blobs are ESP32-only; the S3 route is
+// Jochen's polar-mod technique (start_tx_tone_step + force_tx_gain + direct
+// SDM I2C writes). Not implemented -- these must keep returning 0 rather than
+// pretend, so the UI reports honestly that S3 cannot transmit yet.
 uint32_t espSdrTxBurst(const uint8_t*, size_t, uint32_t, uint32_t, uint8_t,
                        volatile bool*) { return 0; }
 uint32_t espSdrCwTone(uint8_t, uint32_t) { return 0; }
-bool espSdrSetAgc(bool) { return false; }
-bool espSdrSetGain(uint8_t) { return false; }
-bool espSdrAgc() { return false; }
-uint8_t espSdrGain() { return 0; }
 #endif  // SIGNALHOUND_S3
