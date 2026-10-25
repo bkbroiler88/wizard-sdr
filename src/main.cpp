@@ -6151,6 +6151,52 @@ static void cliExec(char* line) {
     // Display orientation. 0=portrait, 1=landscape (default), 2=portrait-flip,
     // 3=landscape-flip. Changing rotation invalidates touch calibration, so
     // we clear it and reboot into the cal flow at the new orientation.
+#ifdef SIGNALHOUND_S3
+    // S3-only: arbitrary-frequency CW carrier in the 13 cm amateur band.
+    //   tx_hz <hz> [gain]   key a carrier (gain 64 strongest .. 127 weakest)
+    //   tx_hz off           stop
+    //   tx_hz               report state
+    // Requires a call sign to be set, same gate as the Morse keyer.
+    if (!strcmp(tok, "tx_hz")) {
+        extern bool     txS3CarrierOn(uint32_t hz, uint8_t gain);
+        extern void     txS3CarrierOff();
+        extern bool     txS3IsOn();
+        extern uint32_t txS3Hz();
+        extern uint32_t txS3ActualHz();
+        extern uint8_t  txS3Gain();
+        extern uint32_t txS3MinHz();
+        extern uint32_t txS3MaxHz();
+        char* a = strtok(nullptr, " ");
+        if (!a) {
+            if (txS3IsOn()) {
+                Serial.printf("tx_hz ON req=%lu actual=%lu gain=%u\n",
+                              (unsigned long)txS3Hz(),
+                              (unsigned long)txS3ActualHz(),
+                              (unsigned)txS3Gain());
+            } else {
+                Serial.printf("tx_hz off (band %lu..%lu)\n",
+                              (unsigned long)txS3MinHz(),
+                              (unsigned long)txS3MaxHz());
+            }
+            return;
+        }
+        if (!strcmp(a, "off") || !strcmp(a, "stop")) {
+            txS3CarrierOff();
+            Serial.println("ok tx_hz off");
+            return;
+        }
+        if (!g_callsign[0]) {
+            Serial.println("err set a call sign first (callsign <CALL>)");
+            return;
+        }
+        uint32_t hz = (uint32_t)strtoul(a, nullptr, 10);
+        char*    b  = strtok(nullptr, " ");
+        uint8_t  g  = b ? (uint8_t)atoi(b) : 127;
+        if (txS3CarrierOn(hz, g)) Serial.println("ok tx_hz on");
+        else                      Serial.println("err tx_hz failed");
+        return;
+    }
+#endif
     if (!strcmp(tok, "rotation") || !strcmp(tok, "rot")) {
         char* a = strtok(nullptr, " ");
         if (!a) {
