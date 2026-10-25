@@ -1,5 +1,10 @@
 // OOK / Morse keyer for classic ESP32 Signalhound.
 //
+// S3 PORT: cert_test blobs (esp_phy_wifi_tx_tone) are ESP32-classic-only.
+// Stub this out entirely on S3 -- the Morse keyer and UI compile but nothing
+// is emitted. Phase 2 (future) would use Jochen's polar-mod SDR-TX path.
+#ifndef SIGNALHOUND_S3
+//
 // Toggles esp_phy_wifi_tx_tone() on/off from a dedicated task at ms resolution
 // to produce on-off-keyed carriers. Primary use: Morse CW TX on 2.4 GHz WiFi
 // channels (including ham-band overlap at ch 1-5 for the 13cm amateur
@@ -179,3 +184,14 @@ void txOokPattern(const char* bits, int bit_ms, uint8_t chan, uint8_t bo) {
 }
 
 }  // extern "C"
+
+#else  // SIGNALHOUND_S3 -- stubs so main.cpp links; no real TX.
+#include <stdint.h>
+extern "C" {
+void txOokInit() {}
+void txOokStop() {}
+bool txOokIsActive() { return false; }
+void txOokMorse(const char*, int, uint8_t, uint8_t) {}
+void txOokPattern(const char*, int, uint8_t, uint8_t) {}
+}
+#endif  // SIGNALHOUND_S3

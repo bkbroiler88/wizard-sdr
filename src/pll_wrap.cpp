@@ -1,5 +1,9 @@
 // Linker --wrap intercept for libphy.a's RFChannelSel().
 //
+// S3 PORT: RFChannelSel is an ESP32-classic libphy symbol -- doesn't exist
+// on S3 (different libphy, different radio). Compile this away on S3.
+#ifndef SIGNALHOUND_S3
+//
 // Dig-deeper variant: can be run in three modes depending on g_pllWrapMode:
 //   0 = PASSTHRU  : just call __real_RFChannelSel, no re-call (safe baseline)
 //   1 = LOG_ONLY  : call real, then log what args came in; don't re-call
@@ -80,3 +84,15 @@ extern "C" int __wrap_RFChannelSel(int chan, int zero) {
 
     return ret;
 }
+
+#else  // SIGNALHOUND_S3 -- stubs so the `pll_*` CLI compiles.
+// Names must match the externs in main.cpp (search for g_pll*).
+volatile int g_pllWrapMode         = 0;
+volatile int g_pllSubOffsetMhz     = 0;
+volatile int g_pllChanOverride     = 0;
+volatile int g_pllWrapHits         = 0;
+volatile int g_pllWrapLastChan     = 0;
+volatile int g_pllWrapLastApplied  = 0;
+volatile int g_pllWrapPreCount     = 0;
+volatile int g_pllWrapPostCount    = 0;
+#endif  // SIGNALHOUND_S3

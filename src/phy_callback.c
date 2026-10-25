@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#ifndef SIGNALHOUND_S3
 
 #include <stdint.h>
 
@@ -42,3 +43,5 @@ STATUS esp_phy_getstopcmd(void)
         return FAIL;
     }
 }
+
+#endif /* SIGNALHOUND_S3 */

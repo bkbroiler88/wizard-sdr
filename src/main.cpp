@@ -245,7 +245,11 @@ static uint8_t g_brightness  = 255;
 
 static void setBrightness(uint8_t b) {
     g_brightness = b;
-    ledcWrite(kBlChannel, b);
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+    ledcWrite(kBlPin, b);     // Arduino core 3.x: pin-based ledcWrite
+#else
+    ledcWrite(kBlChannel, b); // Arduino core 2.x: channel-based
+#endif
 }
 // Normal CYD cal targets sit at 30px from the edges. The AWOK case
 // has a plastic bezel/lip that physically covers that corner zone, so
@@ -863,6 +867,12 @@ static spi_t* g_vspiBus = nullptr;
 static int    g_curSck  = -1, g_curMiso = -1, g_curMosi = -1;
 
 static void vspiMux(int sck, int miso, int mosi) {
+#if defined(SIGNALHOUND_S3) || ESP_ARDUINO_VERSION_MAJOR >= 3
+    // S3 doesn't share a VSPI bus; and Arduino core 3.x dropped the 2-arg
+    // spiDetach* signature. Classic path only.
+    (void)sck; (void)miso; (void)mosi;
+    return;
+#else
     if (!g_vspiBus) return;
     if (g_curSck  >= 0 && g_curSck  != sck)  spiDetachSCK(g_vspiBus,  g_curSck);
     if (g_curMiso >= 0 && g_curMiso != miso) spiDetachMISO(g_vspiBus, g_curMiso);
@@ -871,16 +881,27 @@ static void vspiMux(int sck, int miso, int mosi) {
     spiAttachMISO(g_vspiBus, miso);
     spiAttachMOSI(g_vspiBus, mosi);
     g_curSck = sck; g_curMiso = miso; g_curMosi = mosi;
+#endif
 }
 static void vspiToSd()    { vspiMux(kSdSck,    kSdMiso,    kSdMosi); }
 static void vspiToTouch() { vspiMux(kTouchClk, kTouchMiso, kTouchMosi); }
 
 static void tryMountSd() {
-#ifdef SIGNALHOUND_AWOK
+#if defined(SIGNALHOUND_AWOK) || defined(SIGNALHOUND_S3)
+#ifdef SIGNALHOUND_S3
+    // MUST stay skipped on S3. The SD pin set below is SCK=18 MISO=19
+    // MOSI=23, but on this board GPIO 18 is the FT6336G touch RESET line
+    // and 19/20 are the native USB D-/D+ pair. Calling SPI.begin() on them
+    // re-muxes the touch reset pin into an SPI clock (touch dies) and
+    // clobbers USB-CDC (serial goes unreadable) in one shot. This board's
+    // real SD slot is 4-bit SDMMC on different pads -- a separate job.
+    Serial.println("[sd] skipped on S3 (pins 18/19/23 collide with touch RST + USB)");
+#else
     // AWOK's SD is on the same shared VSPI as the LCD; cannot drive without
     // coordinating through TFT_eSPI. Skip the mount; capture history lives
     // in RAM only on this port until that work lands.
     Serial.println("[sd] skipped on AWOK (shared-SPI arbitration pending)");
+#endif
     return;
 }
 #else
@@ -971,10 +992,10 @@ static void sdLoadLastEvents(int n) {
                   want, (unsigned)nEvents);
     vspiToTouch();
 }
-#endif  // SIGNALHOUND_AWOK else-branch (SD stack)
+#endif  // SIGNALHOUND_AWOK / S3 else-branch (SD stack)
 
-#ifdef SIGNALHOUND_AWOK
-// AWOK stubs so call sites link cleanly; see tryMountSd() above.
+#if defined(SIGNALHOUND_AWOK) || defined(SIGNALHOUND_S3)
+// AWOK + S3 stubs so call sites link cleanly; see tryMountSd() above.
 static void sdAppendEvent(const CaptureEvent*) {}
 static void sdLoadLastEvents(int)              {}
 #endif
@@ -1172,8 +1193,39 @@ constexpr int kNumPresets = sizeof(kPresets) / sizeof(kPresets[0]);
 // ----------------------------------------------------------------------------
 // Touch (direct VSPI, mirrors cyd-bulb-controller/main.cpp:230-261)
 // ----------------------------------------------------------------------------
+#ifdef SIGNALHOUND_S3
+// FT6336G capacitive touch over I2C. Pin ground truth from s3-cyd28-port
+// memory + voice-buddy's config.h. Order matters: Wire.begin() FIRST,
+// then RST pulse LOW 10ms -> HIGH -> wait 300ms. Reg 0x02 top nybble is
+// gesture bits -- mask count with & 0x0F.
+#include <Wire.h>
+constexpr int kS3TouchSda = 16;
+constexpr int kS3TouchScl = 15;
+constexpr int kS3TouchRst = 18;
+constexpr int kS3TouchInt = 21;
+constexpr uint8_t kS3TouchAddr = 0x38;
+static bool g_s3TouchReady = false;
+#endif
+
 void touchInit() {
-#ifdef SIGNALHOUND_AWOK
+#ifdef SIGNALHOUND_S3
+    Wire.begin(kS3TouchSda, kS3TouchScl, 400000);
+    pinMode(kS3TouchRst, OUTPUT);
+    digitalWrite(kS3TouchRst, LOW);
+    delay(10);
+    digitalWrite(kS3TouchRst, HIGH);
+    delay(300);
+    pinMode(kS3TouchInt, INPUT);
+    // Probe for the chip.
+    Wire.beginTransmission(kS3TouchAddr);
+    uint8_t rc = Wire.endTransmission();
+    g_s3TouchReady = (rc == 0);
+    Serial.printf("[tc] s3 ft6336g init: addr=0x%02X rc=%u %s\n",
+                  kS3TouchAddr, rc, g_s3TouchReady ? "READY" : "MISSING");
+    // XPT2046 touch is disabled on S3 (no TOUCH_CS build flag), so TFT_eSPI's
+    // setTouch isn't available. Our touchReadRaw S3 branch above intercepts
+    // the whole touch pipeline before any TFT_eSPI touch call runs.
+#elif defined(SIGNALHOUND_AWOK)
     // Explicit touch CS pin setup -- TFT_eSPI's getTouchRawZ expects the
     // pin to already be in OUTPUT state and parked HIGH; it doesn't do
     // pinMode internally. SquachWatch gets this for free because its
@@ -1197,7 +1249,40 @@ void touchInit() {
 }
 
 bool touchReadRaw(uint16_t& rx, uint16_t& ry, uint16_t& rz) {
-#ifdef SIGNALHOUND_AWOK
+#ifdef SIGNALHOUND_S3
+    // FT6336G read, transcribed from voice-buddy/src/touch.cpp (HW-verified
+    // on this exact LCDWIKI ES3C28P panel). Reg 0x02 = touch count (mask the
+    // low nybble; the top nybble is gesture bits), 0x03..0x06 = X_H X_L Y_H Y_L
+    // in native portrait. Counts outside 1..2 are rejected the same way.
+    //
+    // IMPORTANT: this must be called ONCE per poll. The cap-touch controller
+    // wedges if hammered with back-to-back repeated-start reads, which is why
+    // touchRead() takes a single sample on S3 instead of the XPT2046-style
+    // 3-sample average.
+    if (!g_s3TouchReady) { rx = ry = 0; rz = 0xFFF; return false; }
+    Wire.beginTransmission(kS3TouchAddr);
+    Wire.write(0x02);
+    if (Wire.endTransmission(false) != 0) { rx = ry = 0; rz = 0xFFF; return false; }
+    if (Wire.requestFrom((int)kS3TouchAddr, 5) != 5) { rx = ry = 0; rz = 0xFFF; return false; }
+    uint8_t cnt = Wire.read() & 0x0F;
+    uint8_t xh  = Wire.read();
+    uint8_t xl  = Wire.read();
+    uint8_t yh  = Wire.read();
+    uint8_t yl  = Wire.read();
+    if (cnt == 0 || cnt > 2) { rx = 0; ry = 0; rz = 0xFFF; return false; }
+    // Portrait raw -> landscape screen, voice-buddy's rotation-1 mapping:
+    //   x_screen = ry          y_screen = 239 - rx
+    int portraitX = ((xh & 0x0F) << 8) | xl;   // 0..239
+    int portraitY = ((yh & 0x0F) << 8) | yl;   // 0..319
+    int screenX = constrain(portraitY,       0, 319);
+    int screenY = constrain(239 - portraitX, 0, 239);
+    // Project into the [300..3700] raw space the UI's calibration lerp
+    // expects, so applyTouchCalibration maps straight back to these pixels.
+    rx = (uint16_t)(300 + ((uint32_t)screenX * 3400) / 319);
+    ry = (uint16_t)(300 + ((uint32_t)screenY * 3400) / 239);
+    rz = 0xFFF - 100;
+    return true;
+#elif defined(SIGNALHOUND_AWOK)
     // AWOK pattern per SquachWatch-CYD: TFT_eSPI 2.5.43's getTouchRaw()
     // always returns true even when MISO floats high (reads 0x1FFF). The
     // reliable gate is getTouchRawZ() -- real pressure crosses the Z
@@ -1241,7 +1326,16 @@ bool touchReadRaw(uint16_t& rx, uint16_t& ry, uint16_t& rz) {
 }
 
 bool touchRead(uint16_t& rx, uint16_t& ry) {
+    // 3-sample averaging exists to smooth the XPT2046's noisy resistive ADC.
+    // The S3's FT6336G is capacitive -- its reported coords are already clean,
+    // and three back-to-back repeated-start reads with no gap wedge its I2C
+    // state machine (touch dies after a few seconds). voice-buddy polls it
+    // exactly once per loop; match that.
+#ifdef SIGNALHOUND_S3
+    constexpr int kSamples = 1;
+#else
     constexpr int kSamples = 3;
+#endif
     uint32_t sumX = 0, sumY = 0;
     int hits = 0;
     for (int i = 0; i < kSamples; i++) {
@@ -5277,18 +5371,30 @@ static void uiTask(void*) {
 // ----------------------------------------------------------------------------
 void setup() {
     Serial.begin(115200);
+#ifdef SIGNALHOUND_S3
+    // Native USB-CDC on S3 needs ~3s to enumerate on the host or the first
+    // ~2s of boot logs vanish (per voice-buddy's HW-verified setup on this
+    // exact LCDWIKI ES3C28P panel). Blocking delay is the simplest fix.
+    delay(3000);
+#else
     delay(200);
+#endif
     Serial.println();
-    Serial.println("[sh] Signalhound Phase 1 boot");
+    Serial.println("[sh] Wizards SDR boot");
 
     // --- TFT ---
     tft.init();
     tft.setRotation(1);       // placeholder; will be re-applied from config
     tft.fillScreen(color::BG);
     // Backlight on LEDC so we can PWM for brightness from Settings.
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+    ledcAttach(kBlPin, kBlFreqHz, kBlResBits);
+    ledcWrite(kBlPin, 255);
+#else
     ledcSetup(kBlChannel, kBlFreqHz, kBlResBits);
     ledcAttachPin(kBlPin, kBlChannel);
     ledcWrite(kBlChannel, 255);
+#endif
 
     // --- Config load (brightness, retune state, trigger config) ---
     loadConfig();
@@ -5389,9 +5495,15 @@ void setup() {
                       espSdrGainMax());
     }
 
+#ifndef SIGNALHOUND_S3
     // --- Quick wins from the libphy RE pass -----------------------------
     // Apply the user-configurable TX power cap (default 78 = 19.5 dBm, the
     // highest LIMIT bound in esp_phy_init_data). Clamped 40..78 at load.
+    //
+    // S3 PORT: these require WiFi + PHY to be initialized, which the
+    // ESP-SDR classic debug-path RX takes care of on classic. The S3 stub
+    // of espSdrBegin() returns false without initializing anything, so
+    // calling these would crash. Skip for S3.
     {
         esp_err_t e = esp_wifi_set_max_tx_power((int8_t)g_txPowerCap);
         Serial.printf("[sh] esp_wifi_set_max_tx_power(%u) rc=%d (%.2f dBm)\n",
@@ -5402,6 +5514,7 @@ void setup() {
     // uninterrupted carrier.
     phy_set_wifi_mode_only(true);
     Serial.println("[sh] phy_set_wifi_mode_only(true) -- WiFi-only radio");
+#endif
 }
 
 // --- Experimental serial CLI for poking the undocumented TX path --------

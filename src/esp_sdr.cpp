@@ -6,7 +6,12 @@
 //  with the ESP-SDR team's documentation preserved as comments.
 //
 //  Phase 2.0 slice: just Wi-Fi init + prepare_rx() + read gain_max. No capture.
+//
+//  S3 PORT: ROM symbols rom_pbus_* etc are classic-ESP32-only. On S3 the
+//  entire file compiles away to the stubs at the bottom; rfTask falls back
+//  to synthetic frames.
 // ============================================================================
+#ifndef SIGNALHOUND_S3
 
 #include "esp_sdr.h"
 #include <Arduino.h>
@@ -406,3 +411,20 @@ bool espSdrAcquireBurst(uint32_t* out, size_t n, uint8_t clockIdx, uint32_t* ela
     if (elapsedUs) *elapsedUs = elapsed;
     return true;
 }
+
+#else  // SIGNALHOUND_S3 -- stubs so rfTask + main.cpp link; synthetic frames.
+#include "esp_sdr.h"
+bool espSdrBegin() { return false; }
+uint8_t espSdrGainMax() { return 0; }
+bool espSdrReady() { return false; }
+bool espSdrAcquireBurst(uint32_t*, size_t, uint8_t, uint32_t*) { return false; }
+bool espSdrSetChannel(uint8_t) { return false; }
+uint32_t espSdrFreqMHz() { return 2412; }
+uint32_t espSdrTxBurst(const uint8_t*, size_t, uint32_t, uint32_t, uint8_t,
+                       volatile bool*) { return 0; }
+uint32_t espSdrCwTone(uint8_t, uint32_t) { return 0; }
+bool espSdrSetAgc(bool) { return false; }
+bool espSdrSetGain(uint8_t) { return false; }
+bool espSdrAgc() { return false; }
+uint8_t espSdrGain() { return 0; }
+#endif  // SIGNALHOUND_S3
