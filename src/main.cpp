@@ -235,8 +235,16 @@ constexpr uint16_t kTouchPressureThreshold = 800;
 constexpr char kCalNamespace[] = "shdr";
 constexpr char kCfgNamespace[] = "shcfg";    // config (freq/span/FFT/gain/trig)
 
-// Brightness: PWM on BL (GPIO 21) via LEDC channel 0. 0..255 duty.
+// Brightness: PWM on the panel's backlight pin via LEDC channel 0, 0..255.
+// MUST track TFT_BL per board. This was hardcoded to 21 (the classic CYD's
+// pin), which on AWOK silently PWM'd nothing and on S3 drove GPIO 21 -- the
+// FT6336G interrupt line -- at 25 kHz while the real backlight on 45 was
+// left to TFT_eSPI.
+#ifdef TFT_BL
+constexpr int  kBlPin        = TFT_BL;
+#else
 constexpr int  kBlPin        = 21;
+#endif
 constexpr int  kBlChannel    = 0;
 constexpr int  kBlFreqHz     = 25000;   // 25 kHz, above human hearing
                                         // (5 kHz made the CYD caps/inductor sing)
