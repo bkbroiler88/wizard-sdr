@@ -97,6 +97,7 @@ enum class Screen : uint8_t {
     TX_HOP,       // sub-screen: FHSS reference emitter
     SETTINGS,
     CALL_EDIT,    // sub-screen of Settings: alphanumeric call sign editor
+    TX_HAM,       // S3 only: arbitrary-frequency CW carrier, 2320-2450 MHz
     _COUNT
 };
 
@@ -145,14 +146,20 @@ static int      g_hopCycleIdx    = 0;
 // forward-declared here so hop helpers above can reference them.
 struct AdvTune  { uint8_t wifiCh; uint8_t span; uint16_t targetMhz; int bleCh; };
 struct ConnTune { uint8_t wifiCh; uint8_t span; };
+// WiFi + Zigbee hunts reuse ConnTune's shape (a cycle of wifiCh/span park
+// positions). Both are passive receive-only -- the hunt just tunes the
+// watcher and the classifier reads the ring. No transmit.
 extern const AdvTune  kAdvTunes[3];
 extern const ConnTune kConnTunes[2];
+extern const ConnTune kWifiTunes[3];
+extern const ConnTune kZbTunes[2];
 constexpr uint32_t kHopCycleDwellMs = 300;
 
 static const char* const kScreenName[] = {
     "HOME", "LIVE", "TRIGGER", "RECORD", "CAPTURES",
     "DECODING", "FINDING", "TUNE", "TRANSMIT",
     "TX_CW", "TX_80211", "TX_MORSE", "TX_HOP", "SETTINGS", "CALL_EDIT",
+    "TX_HAM",
 };
 
 // ----------------------------------------------------------------------------
@@ -305,6 +312,26 @@ const AdvTune kAdvTunes[3] = {
 //   ch 11 S40: center 2462, range 2442-2482 → BT 40..78 (data chs 40-76)
 // ConnTune struct is forward-declared above (SpanMode block).
 const ConnTune kConnTunes[2] = {
+    { 3,  (uint8_t)SpanMode::S40 },
+    { 11, (uint8_t)SpanMode::S40 },
+};
+
+// WIFI hunt: the three non-overlapping 2.4 GHz WiFi channels (1/6/11 ->
+// 2412/2437/2462 MHz). Each is ~20 MHz wide; a 40 MHz span centered on the
+// channel captures it with guard. wifiCh==the WiFi channel here since
+// center = 2407 + wifiCh*5 lands exactly on 2412/2437/2462.
+const ConnTune kWifiTunes[3] = {
+    { 1,  (uint8_t)SpanMode::S40 },   // ch 1  -> 2412, covers BT 0..30
+    { 6,  (uint8_t)SpanMode::S40 },   // ch 6  -> 2437, covers BT 15..55
+    { 11, (uint8_t)SpanMode::S40 },   // ch 11 -> 2462, covers BT 40..78
+};
+
+// ZB hunt: IEEE 802.15.4 / Zigbee ch 11..26 = 2405 + 5*(ch-11) MHz
+// (2405..2480, i.e. BT ch 3..78), each 2 MHz wide. Two 40 MHz park
+// positions cover the whole band with overlap at the middle:
+//   ch 3  S40: center 2422, range 2402-2442 -> ZB ch 11..19
+//   ch 11 S40: center 2462, range 2442-2482 -> ZB ch 19..26
+const ConnTune kZbTunes[2] = {
     { 3,  (uint8_t)SpanMode::S40 },
     { 11, (uint8_t)SpanMode::S40 },
 };
@@ -2640,20 +2667,60 @@ static void hopFormatLine_CONN(int row, const HopClass& cls,
     }
 }
 
-static void hopFormatLine_NotImpl(int row, const char* name,
-                                  char* main, size_t mainSz,
-                                  char* sub,  size_t subSz,
-                                  uint16_t& markerCol) {
-    markerCol = color::DIM;
+// WIFI hunt: sum the per-BT-channel usage across each of the three
+// non-overlapping WiFi channels' ~20 MHz footprints and report occupancy.
+// WiFi ch 1 center 2412 = BT 10 (BT 0..20), ch 6 = BT 35 (25..45),
+// ch 11 = BT 60 (50..70). Marks the channel the cycle is currently parked on.
+static void hopFormatLine_WIFI(int row, const HopClass& cls,
+                               char* main, size_t mainSz,
+                               char* sub,  size_t subSz,
+                               uint16_t& markerCol) {
+    static const int wch[3]  = { 1, 6, 11 };
+    static const int lo[3]   = { 0, 25, 50 };
+    static const int hi[3]   = { 20, 45, 70 };
+    static const uint16_t mhz[3] = { 2412, 2437, 2462 };
+    markerCol = color::OK_GREEN;
+    unsigned hits = 0;
+    for (int bt = lo[row]; bt <= hi[row]; bt++) hits += cls.usagePerBtCh[bt];
+    // Which WiFi channel is the cycle currently parked on?
+    int tuned = (g_hopMode == HopMode::WIFI) ? g_hopCycleIdx : -1;
+    const char* mark = (row == tuned) ? "*" : " ";
+    snprintf(main, mainSz, "%sWiFi %d:", mark, wch[row]);
+    snprintf(sub,  subSz,  "%u (%u MHz)", hits, (unsigned)mhz[row]);
+}
+
+// ZB hunt: IEEE 802.15.4 ch 11..26 at 2405 + 5*(ch-11) MHz = BT ch 3..78 in
+// steps of 5, each 2 MHz wide. Count how many ZB channels show activity
+// (hits in a +/-1 BT-ch window around the center), the total, and the
+// busiest ZB channel.
+static void hopFormatLine_ZB(int row, const HopClass& cls,
+                             char* main, size_t mainSz,
+                             char* sub,  size_t subSz,
+                             uint16_t& markerCol) {
+    markerCol = color::BRIGHT;
+    int activeChs = 0, totalHits = 0, topCh = 0, topHits = 0;
+    for (int ch = 11; ch <= 26; ch++) {
+        int btCenter = 3 + 5 * (ch - 11);       // 3,8,13,...,78
+        int h = cls.usagePerBtCh[btCenter];
+        if (btCenter > 0)  h += cls.usagePerBtCh[btCenter - 1];
+        if (btCenter < 78) h += cls.usagePerBtCh[btCenter + 1];
+        if (h > 0) { activeChs++; totalHits += h; }
+        if (h > topHits) { topHits = h; topCh = ch; }
+    }
     if (row == 0) {
-        snprintf(main, mainSz, "%s hunt:", name);
-        snprintf(sub,  subSz,  "not yet");
+        snprintf(main, mainSz, "ZB hits:");
+        snprintf(sub,  subSz,  "%d in %d ch", totalHits, activeChs);
     } else if (row == 1) {
-        snprintf(main, mainSz, "coming later");
-        sub[0] = 0;
+        if (topHits > 0) {
+            snprintf(main, mainSz, "busiest:");
+            snprintf(sub,  subSz,  "ch %d (%d)", topCh, topHits);
+        } else {
+            snprintf(main, mainSz, "busiest:");
+            snprintf(sub,  subSz,  "n/a");
+        }
     } else {
-        snprintf(main, mainSz, "tap CYC/37/38/39");
-        sub[0] = 0;
+        snprintf(main, mainSz, "coverage:");
+        snprintf(sub,  subSz,  "%d / 16 chs", activeChs);
     }
 }
 
@@ -2672,10 +2739,10 @@ static void hopFormatLine(int row, const HopClass& cls,
             hopFormatLine_CONN(row, cls, main, mainSz, sub, subSz, markerCol);
             break;
         case HopMode::WIFI:
-            hopFormatLine_NotImpl(row, "WIFI", main, mainSz, sub, subSz, markerCol);
+            hopFormatLine_WIFI(row, cls, main, mainSz, sub, subSz, markerCol);
             break;
         case HopMode::ZB:
-            hopFormatLine_NotImpl(row, "ZB",   main, mainSz, sub, subSz, markerCol);
+            hopFormatLine_ZB(row, cls, main, mainSz, sub, subSz, markerCol);
             break;
     }
 }
@@ -2743,25 +2810,9 @@ static const char* const kHopChipLbl[7] = { "CYC", "37", "38", "39", "CONN", "WI
 static void drawHopModeChips() {
     for (int i = 0; i < 7; i++) {
         int x, y, w, h; hopModeChipRect(i, x, y, w, h);
-        // Enabled hunts: 0..3 (ADV sub-modes) + 4 (CONN). 5=WIFI, 6=ZB stubs.
-        bool enabled = (i <= 4);
-        bool on      = ((int)g_hopMode == i);
-        if (enabled) {
-            drawGlowButton(x, y, w, h, kHopChipLbl[i], on, 2);
-        } else if (on) {
-            // Selected placeholder: amber ring + amber text to signal
-            // "mode selected but not implemented yet."
-            tft.drawRoundRect(x, y, w, h, 4, color::WARN_AMBER);
-            tft.setTextDatum(MC_DATUM);
-            tft.setTextColor(color::WARN_AMBER, color::BG);
-            tft.drawString(kHopChipLbl[i], x + w / 2, y + h / 2, 1);
-        } else {
-            // Idle placeholder: dim ring + dim text.
-            tft.drawRoundRect(x, y, w, h, 4, color::DIM);
-            tft.setTextDatum(MC_DATUM);
-            tft.setTextColor(color::DIM, color::BG);
-            tft.drawString(kHopChipLbl[i], x + w / 2, y + h / 2, 1);
-        }
+        // All seven hunts now wired: 0..3 ADV, 4 CONN, 5 WIFI, 6 ZB.
+        bool on = ((int)g_hopMode == i);
+        drawGlowButton(x, y, w, h, kHopChipLbl[i], on, 2);
     }
 }
 static bool inHopModeChip(int tx, int ty, int& outIdx) {
@@ -2798,7 +2849,18 @@ static void hopApplyMode(HopMode m) {
             g_wantSpan       = kConnTunes[0].span;
             g_hopCycleNextMs = millis() + kHopCycleDwellMs;
             break;
-        default: break;  // WIFI/ZB stubs
+        case HopMode::WIFI:
+            g_hopCycleIdx    = 0;
+            g_wifiCh         = kWifiTunes[0].wifiCh;
+            g_wantSpan       = kWifiTunes[0].span;
+            g_hopCycleNextMs = millis() + kHopCycleDwellMs;
+            break;
+        case HopMode::ZB:
+            g_hopCycleIdx    = 0;
+            g_wifiCh         = kZbTunes[0].wifiCh;
+            g_wantSpan       = kZbTunes[0].span;
+            g_hopCycleNextMs = millis() + kHopCycleDwellMs;
+            break;
     }
     // Invalidate per-bin floor so the previous tune's noise profile doesn't
     // mask fresh events on the new center freq.
@@ -2834,6 +2896,14 @@ static void hopCycleTick() {
         g_hopCycleIdx    = (g_hopCycleIdx + 1) % 2;
         g_wifiCh         = kConnTunes[g_hopCycleIdx].wifiCh;
         g_wantSpan       = kConnTunes[g_hopCycleIdx].span;
+    } else if (g_hopMode == HopMode::WIFI) {
+        g_hopCycleIdx    = (g_hopCycleIdx + 1) % 3;
+        g_wifiCh         = kWifiTunes[g_hopCycleIdx].wifiCh;
+        g_wantSpan       = kWifiTunes[g_hopCycleIdx].span;
+    } else if (g_hopMode == HopMode::ZB) {
+        g_hopCycleIdx    = (g_hopCycleIdx + 1) % 2;
+        g_wifiCh         = kZbTunes[g_hopCycleIdx].wifiCh;
+        g_wantSpan       = kZbTunes[g_hopCycleIdx].span;
     } else {
         return;    // non-cycling modes
     }
@@ -4253,7 +4323,14 @@ struct TxHubTile {
 };
 
 static const TxHubTile kHubTiles[4] = {
+#ifdef SIGNALHOUND_S3
+    // S3's CW tile drives the real arbitrary-frequency carrier (cert_test is
+    // ESP32-classic-only and stubbed here). This is the off-grid ham-band TX
+    // the classic chip physically can't reach.
+    { "CW",     "2320-2450",    "ham 13 cm",   color::WARN_AMBER,  Screen::TX_HAM,   0, false, false },
+#else
     { "CW",     "tone/sweep",   "cert_test",   color::OK_GREEN,    Screen::TX_CW,    2, true,  true  },
+#endif
     { "802.11", "beacon flood", "ch 1-13 hop", color::OK_GREEN,    Screen::TX_80211, 3, true,  false },
     { "Morse",  "CW keyer",     "ham 13 cm",   color::WARN_AMBER,  Screen::TX_MORSE, 4, false, false },
     { "Hop",    "FHSS test",    "self-check",  color::BRIGHT,      Screen::TX_HOP,   5, false, false },
@@ -4539,6 +4616,126 @@ static bool morseTouch(int tx, int ty) {
     }
     return false;
 }
+
+// ---------------------------------------------------------------------------
+// TX_HAM sub-screen (S3 only): arbitrary-frequency CW carrier, 2320-2450 MHz.
+// Backend is txS3CarrierOn/Off in src/tx_s3.cpp (HackRF-verified). This is
+// the off-grid 13 cm amateur-band TX the classic ESP32 physically cannot do.
+// Requires a call sign, same gate as the Morse keyer.
+// ---------------------------------------------------------------------------
+#ifdef SIGNALHOUND_S3
+extern bool     txS3CarrierOn(uint32_t hz, uint8_t gain);
+extern void     txS3CarrierOff();
+extern bool     txS3IsOn();
+extern uint32_t txS3ActualHz();
+
+static uint16_t g_hamMhz  = 2320;   // 2320..2450
+static uint8_t  g_hamGain = 110;    // 64 strongest .. 127 weakest
+
+constexpr int kHamStepY   = 70;     // MHz stepper row
+constexpr int kHamGainY   = 120;    // gain stepper row
+constexpr int kHamGoY     = 175;
+constexpr int kHamGoH     = 50;
+
+static void drawTxHamScreen() {
+    tft.fillScreen(color::BG);
+    drawCornerBack();
+    tft.setTextDatum(MC_DATUM);
+    tft.setTextColor(color::WARN_AMBER, color::BG);
+    tft.drawString("HAM CW", tft.width() / 2, 20, 4);
+
+    bool on = txS3IsOn();
+
+    // Current frequency, large. When keyed, show the actual synthesized Hz.
+    char f[24];
+    if (on) snprintf(f, sizeof(f), "%.3f MHz", txS3ActualHz() / 1e6);
+    else    snprintf(f, sizeof(f), "%u.000 MHz", (unsigned)g_hamMhz);
+    tft.setTextColor(on ? color::OK_GREEN : color::BRIGHT, color::BG);
+    tft.drawString(f, tft.width() / 2, 46, 4);
+
+    // MHz steppers: -10 -1  [MHz]  +1 +10
+    const int sw = 46, sh = 30, gap = 6;
+    const int row1x = 8;
+    drawGlowButton(row1x,                    kHamStepY, sw, sh, "-10", !on, 2);
+    drawGlowButton(row1x + (sw + gap),       kHamStepY, sw, sh, "-1",  !on, 2);
+    drawGlowButton(tft.width() - row1x - sw,              kHamStepY, sw, sh, "+10", !on, 2);
+    drawGlowButton(tft.width() - row1x - sw - (sw + gap), kHamStepY, sw, sh, "+1",  !on, 2);
+    tft.setTextDatum(MC_DATUM);
+    tft.setTextColor(color::MID, color::BG);
+    tft.drawString("MHz", tft.width() / 2, kHamStepY + sh / 2, 2);
+
+    // Gain steppers: stronger <  [gain]  > weaker  (lower code = stronger)
+    drawGlowButton(row1x,                    kHamGainY, sw, sh, "<str", !on, 1);
+    drawGlowButton(tft.width() - row1x - sw, kHamGainY, sw, sh, "wk>",  !on, 1);
+    char g[20];
+    snprintf(g, sizeof(g), "gain %u", (unsigned)g_hamGain);
+    tft.setTextColor(color::MID, color::BG);
+    tft.drawString(g, tft.width() / 2, kHamGainY + sh / 2, 2);
+
+    // GO / STOP
+    drawGlowButton(10, kHamGoY, tft.width() - 20, kHamGoH, "", true, 2);
+    tft.setTextColor(on ? color::ALERT_RED : color::OK_GREEN, color::BG);
+    tft.drawString(on ? "STOP" : "KEY", tft.width() / 2, kHamGoY + kHamGoH / 2, 4);
+
+    // Footer: licence + call-sign gate state
+    tft.setTextDatum(MC_DATUM);
+    tft.setTextColor(color::DIM, color::BG);
+    if (!g_callsign[0]) {
+        tft.setTextColor(color::WARN_AMBER, color::BG);
+        tft.drawString("set a call sign in Settings first",
+                       tft.width() / 2, kHamGoY + kHamGoH + 12, 1);
+    } else {
+        tft.drawString("13 cm amateur band - licensed ops only",
+                       tft.width() / 2, kHamGoY + kHamGoH + 12, 1);
+    }
+}
+
+static bool txHamTouch(int tx, int ty) {
+    bool on = txS3IsOn();
+    const int sw = 46, sh = 30, gap = 6;
+    const int row1x = 8;
+    // MHz steppers only adjustable while OFF (retuning a live carrier mid-key
+    // isn't wired; stop, retune, re-key).
+    if (!on && ty >= kHamStepY && ty < kHamStepY + sh) {
+        int xM10 = row1x, xM1 = row1x + (sw + gap);
+        int xP10 = tft.width() - row1x - sw, xP1 = xP10 - (sw + gap);
+        int v = g_hamMhz;
+        if      (tx >= xM10 && tx < xM10 + sw) v -= 10;
+        else if (tx >= xM1  && tx < xM1  + sw) v -= 1;
+        else if (tx >= xP1  && tx < xP1  + sw) v += 1;
+        else if (tx >= xP10 && tx < xP10 + sw) v += 10;
+        else return false;
+        if (v < 2320) v = 2320;
+        if (v > 2450) v = 2450;
+        g_hamMhz = (uint16_t)v;
+        return true;
+    }
+    // Gain steppers (step 5 codes, clamp 64..127).
+    if (!on && ty >= kHamGainY && ty < kHamGainY + sh) {
+        int xL = row1x, xR = tft.width() - row1x - sw;
+        int v = g_hamGain;
+        if      (tx >= xL && tx < xL + sw) v -= 5;   // stronger
+        else if (tx >= xR && tx < xR + sw) v += 5;   // weaker
+        else return false;
+        if (v < 64)  v = 64;
+        if (v > 127) v = 127;
+        g_hamGain = (uint8_t)v;
+        return true;
+    }
+    // KEY / STOP
+    if (ty >= kHamGoY && ty < kHamGoY + kHamGoH && tx >= 10 && tx < tft.width() - 10) {
+        if (on) {
+            txS3CarrierOff();
+        } else if (!g_callsign[0]) {
+            // gate: no call sign, do nothing but redraw (footer already warns)
+        } else {
+            txS3CarrierOn((uint32_t)g_hamMhz * 1000000u, g_hamGain);
+        }
+        return true;
+    }
+    return false;
+}
+#endif  // SIGNALHOUND_S3
 
 // ---------------------------------------------------------------------------
 // HOP sub-screen: FHSS reference emitter stub. Full implementation to follow;
@@ -5033,6 +5230,9 @@ static void renderCurrentScreen() {
         case Screen::TX_80211: drawTx80211Screen();     break;
         case Screen::TX_MORSE: drawMorseScreen();       break;
         case Screen::TX_HOP:   drawHopScreen();         break;
+#ifdef SIGNALHOUND_S3
+        case Screen::TX_HAM:   drawTxHamScreen();       break;
+#endif
         case Screen::CALL_EDIT:drawCallEditScreen();    break;
         case Screen::SETTINGS: drawSettingsScreen();    break;
         default:               drawPlaceholder(g_screen); break;
@@ -5085,6 +5285,14 @@ static bool handleTouchOnce() {
                 persistBootDest(1);
                 return true;
             }
+#ifdef SIGNALHOUND_S3
+            if (g_screen == Screen::TX_HAM) {
+                txS3CarrierOff();            // never leave a carrier keyed
+                g_screen = Screen::TRANSMIT;
+                persistBootDest(1);
+                return true;
+            }
+#endif
             if (g_screen == Screen::CALL_EDIT) {
                 // Discard edits; return to Settings.
                 g_screen = Screen::SETTINGS;
@@ -5176,6 +5384,11 @@ static bool handleTouchOnce() {
             g_cfgDirty = true;
             return true;
         }
+#ifdef SIGNALHOUND_S3
+        if (g_screen == Screen::TX_HAM && txHamTouch(x, y)) {
+            return true;
+        }
+#endif
         if (g_screen == Screen::TX_MORSE && morseTouch(x, y)) {
             return true;
         }
