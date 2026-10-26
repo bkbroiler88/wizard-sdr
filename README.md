@@ -169,17 +169,27 @@ Wizards SDR builds on and depends on several open-source projects:
 
 ### Research and inspiration
 
-Transmit-side techniques were informed by prior ESP32 SDR work. Wizards SDR
-on classic ESP32 uses a different approach (`--wrap=RFChannelSel` linker
-intercept over `cert_test`'s existing WiFi channel grid) but these projects
-proved the broader space is reachable:
+The S3 build's radio code is derived from two projects, both of which did the
+hard reverse-engineering:
 
-- **Jochen Hoenicke's esp-sdr-tx** — polar-mod CW transmit on ESP32-S3 via
-  `start_tx_tone_step` + `force_tx_gain` + direct SDM I2C writes.
-  <https://github.com/jhoenicke/esp-sdr-tx>
-- **ESPARGOS** (CSI-based receiver work on ESP32) — pointer to the broader
-  undocumented register surface. <https://espargos.net/>
-- **Ragnar** — ESP-SDR firmware exploring undocumented DUMP registers.
+- **[esp-sdr](https://espargos.net/espsdr/)** (ESPARGOS) — the debug-path
+  receiver. The S3 RX driver in `src/esp_sdr.cpp` transcribes the register
+  sequence from its `main/targets/esp32s3/receiver.c`, as the classic ESP32
+  path does from `targets/esp32`.
+- **[jochenhammes/esp32-sdr-trx](https://github.com/jochenhammes/esp32-sdr-trx)**
+  by **Jochen Hammes** — arbitrary-frequency transmit on the ESP32-S3,
+  licensed 0BSD. The CW carrier in `src/tx_s3.cpp` transcribes its tune/key
+  ritual (`firmware/src/radio.c`, `src/lo_plan.h`, `src/board.h`,
+  `protocol/transmit.h`): the RF PLL's sigma-delta word over the analog
+  regi2c bus, the VCO capacitor lock scan, and the gain field at
+  `0x60006040`. His write-up is in that repo's
+  `docs/research/TX-RESEARCH.md`. Upstream also does FM/SSB by polar
+  modulation; Wizards SDR implements CW only.
+
+Classic ESP32 takes a different and much more limited route — a
+`--wrap=RFChannelSel` linker intercept over `cert_test`'s existing WiFi
+channel grid — because libphy's commit path there overrides any attempt to
+steer the PLL off-raster.
 
 ### Hardware
 

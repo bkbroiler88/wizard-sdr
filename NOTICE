@@ -16,13 +16,24 @@ This product includes software developed by:
   pioarduino — Arduino-on-IDF-5 build platform.
     https://github.com/pioarduino/platform-espressif32
 
-This firmware was informed by prior ESP32 SDR research. We do not vendor
-their code, but acknowledge:
+This firmware contains work DERIVED from the following projects. No source
+files are vendored verbatim, but register sequences, tuning rituals and
+constants were transcribed from them, and they did the reverse-engineering
+this radio code rests on:
 
-  Jochen Hoenicke — esp-sdr-tx (polar-mod CW TX on ESP32-S3)
-    https://github.com/jhoenicke/esp-sdr-tx
-  ESPARGOS — ESP32 CSI receiver work
-    https://espargos.net/
+  Jochen Hammes — esp32-sdr-trx (arbitrary-frequency TX on ESP32-S3).
+    Licensed 0BSD. src/tx_s3.cpp is derived from its firmware/src/radio.c,
+    src/lo_plan.h, src/board.h and protocol/transmit.h -- the RF PLL
+    sigma-delta programming, the VCO capacitor lock scan, and the gain
+    field at 0x60006040.
+    https://github.com/jochenhammes/esp32-sdr-trx
+
+  ESPARGOS — esp-sdr, the debug-path receiver.
+    The RX register sequences in src/esp_sdr.cpp are transcribed from its
+    main/targets/esp32/receiver.c (classic ESP32) and
+    main/targets/esp32s3/receiver.c (ESP32-S3).
+    https://espargos.net/espsdr/
+
   Ragnar — undocumented-register exploration firmware
 
 Hardware designs referenced:
