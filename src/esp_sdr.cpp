@@ -36,6 +36,12 @@ static constexpr uint32_t RX_GAIN     = 0x3ff5c02cu;    // AGC + manual gain
 static constexpr uint32_t DUMP_CTRL   = 0x60033d90u;    // (used in Phase 2.1)
 static constexpr uint32_t DUMP_STATUS = 0x60033d94u;    // (used in Phase 2.1)
 static constexpr uint32_t DUMP_BYTES  = 0x60033dc4u;    // (used in Phase 2.1)
+// ADC force-on around the dump. Without it, PHY gating intermittently leaks
+// the inactive converter's fixed value into the samples (stuck/constant I/Q).
+// From esp-sdr targets/esp32/receiver.c commit 0df9857 ("Fix for intermittent
+// fixed I/Q values", #22). Bits 9+8 = force-enable + ADC-on.
+static constexpr uint32_t ADC_CTRL     = 0x3ff460a0u;
+static constexpr uint32_t ADC_ON_FORCE = (1u << 9) | (1u << 8);
 
 // ------- Undocumented ROM symbols (resolved by Arduino-ESP32's rom.ld) -------
 // These live in the ESP32 bootROM. The ESP-SDR team identified them via
@@ -364,6 +370,15 @@ bool espSdrAcquireBurst(uint32_t* out, size_t n, uint8_t clockIdx, uint32_t* ela
     // hardware will overwrite, and we memcpy them out immediately after.
     REG_WRITE(DUMP_CTRL, 0);
 
+    // --- Force the ADC on for the duration of the dump. RX clock forcing
+    //     alone does not keep it on; PHY gating otherwise inserts short runs
+    //     of the inactive converter's fixed value. Read-modify-write so a
+    //     concurrent PHY update to other bits survives; restore after.
+    //     (esp-sdr commit 0df9857.)
+    uint32_t adcOn = DPORT_REG_READ(ADC_CTRL) & ADC_ON_FORCE;
+    DPORT_REG_WRITE(ADC_CTRL, DPORT_REG_READ(ADC_CTRL) | ADC_ON_FORCE);
+    esp_rom_delay_us(2);
+
     // --- Switch SRAM bank 2 into MAC dump mode 3 (full 64 KB aperture).
     //     Preserve the previous owner + byte-select so Wi-Fi doesn't choke
     //     after we hand them back.
@@ -399,6 +414,9 @@ bool espSdrAcquireBurst(uint32_t* out, size_t n, uint8_t clockIdx, uint32_t* ela
     esp_rom_delay_us(10);
     DPORT_REG_WRITE(DPORT_IRAM_DRAM_AHB_SEL_REG, ownerSave);
     REG_WRITE(DUMP_BYTES, byteSave);
+    // Restore only the ADC force bits (9+8) to their saved state; leave any
+    // bits the PHY touched meanwhile alone. (esp-sdr commit 0df9857.)
+    DPORT_REG_WRITE(ADC_CTRL, (DPORT_REG_READ(ADC_CTRL) & ~ADC_ON_FORCE) | adcOn);
 
     if (!(result & BIT(18)) || (status & 0x7fffu) != n) {
         Serial.printf("[sdr] acquire TIMEOUT result=0x%08lx status=0x%08lx elapsed=%luus\n",
