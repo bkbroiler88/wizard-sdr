@@ -1943,7 +1943,18 @@ struct HomeTile {
     const char*  label;
     TuneTab      initialTab;    // only honored when screen == TUNE
 };
-static const HomeTile kTiles[6] = {
+#if !defined(SIGNALHOUND_AWOK) && !defined(SIGNALHOUND_S3)
+static const HomeTile kTiles[] = {
+    { Screen::LIVE,      "Live",     TuneTab::TUNE },
+    { Screen::TUNE,      "Tune",     TuneTab::TUNE },
+    { Screen::TUNE,      "Gain",     TuneTab::GAIN },
+    { Screen::TRIGGER,   "Trigger",  TuneTab::TUNE },
+    { Screen::TRANSMIT,  "Transmit", TuneTab::TUNE },
+    { Screen::SETTINGS,  "Settings", TuneTab::TUNE },
+    { Screen::CAPTURES,  "Captures", TuneTab::TUNE },   // I/Q file list + viewer
+};
+#else
+static const HomeTile kTiles[] = {
     { Screen::LIVE,      "Live",     TuneTab::TUNE },
     { Screen::TUNE,      "Tune",     TuneTab::TUNE },
     { Screen::TUNE,      "Gain",     TuneTab::GAIN },
@@ -1951,6 +1962,8 @@ static const HomeTile kTiles[6] = {
     { Screen::TRANSMIT,  "Transmit", TuneTab::TUNE },
     { Screen::SETTINGS,  "Settings", TuneTab::TUNE },
 };
+#endif
+static constexpr int kTileCount = (int)(sizeof(kTiles) / sizeof(kTiles[0]));
 
 // 3-column by 2-row grid under the title.
 constexpr int kHomeTitleY = 24;   // vertical center of title text
@@ -1959,7 +1972,8 @@ constexpr int kHomeGridLeftPad = 10;
 constexpr int kHomeGridGap = 10;
 
 static void tileRect(int idx, int& x, int& y, int& w, int& h) {
-    const int cols = 3, rows = 2;
+    const int cols = 3;
+    const int rows = (kTileCount + cols - 1) / cols;
     int availW = tft.width()  - kHomeGridLeftPad * 2;
     int availH = tft.height() - kHomeGridTop - 10;
     w = (availW - (cols - 1) * kHomeGridGap) / cols;
@@ -1972,18 +1986,25 @@ static void tileRect(int idx, int& x, int& y, int& w, int& h) {
 static void drawHome() {
     tft.fillScreen(color::BG);
     drawGlowTitle("Wizards SDR", tft.width() / 2, kHomeTitleY, 4);
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < kTileCount; i++) {
         int x, y, w, h; tileRect(i, x, y, w, h);
         drawGlowButton(x, y, w, h, kTiles[i].label, true, 2);
     }
 }
 
+#if !defined(SIGNALHOUND_AWOK) && !defined(SIGNALHOUND_S3)
+static void scanIqFiles();                   // fwd (defined below with the screen)
+#endif
+
 static bool homeTouch(int tx, int ty) {
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < kTileCount; i++) {
         int x, y, w, h; tileRect(i, x, y, w, h);
         if (tx >= x && tx < x + w && ty >= y && ty < y + h) {
             g_screen  = kTiles[i].screen;
             if (g_screen == Screen::TUNE) g_tuneTab = kTiles[i].initialTab;
+#if !defined(SIGNALHOUND_AWOK) && !defined(SIGNALHOUND_S3)
+            if (g_screen == Screen::CAPTURES) scanIqFiles();   // refresh on entry
+#endif
             return true;
         }
     }
@@ -5239,6 +5260,115 @@ static bool callEditTouch(int tx, int ty) {
 // ----------------------------------------------------------------------------
 // Core-1 UI task: screen dispatch + touch
 // ----------------------------------------------------------------------------
+#if !defined(SIGNALHOUND_AWOK) && !defined(SIGNALHOUND_S3)
+// ===== Captures screen: list saved I/Q .cs8 files, tap to replay ============
+struct IqFile { int seq; uint32_t bytes; };
+static IqFile        g_iqList[24];
+static int           g_iqCount   = 0;
+static int           g_iqScroll  = 0;
+static volatile int  g_iqViewReq = -1;     // seq to replay (loopTask picks up)
+static volatile bool g_iqCapReq  = false;  // Rec tapped (loopTask runs iqcap)
+static volatile bool g_iqRescan  = false;  // re-scan + redraw after a capture
+
+static void scanIqFiles() {
+    g_iqCount = 0; g_iqScroll = 0;
+    if (!g_sdMounted) return;
+    vspiToSd();
+    File dir = SD.open("/signalhound/iq");
+    if (dir) {
+        for (;;) {
+            File e = dir.openNextFile();
+            if (!e) break;
+            const char* nm = e.name();
+            const char* base = strrchr(nm, '/'); base = base ? base + 1 : nm;
+            size_t L = strlen(base);
+            if (L > 7 && base[0] == 'i' && base[1] == 'q'
+                && strcmp(base + L - 4, ".cs8") == 0
+                && g_iqCount < (int)(sizeof(g_iqList) / sizeof(g_iqList[0]))) {
+                g_iqList[g_iqCount].seq   = atoi(base + 2);
+                g_iqList[g_iqCount].bytes = (uint32_t)e.size();
+                g_iqCount++;
+            }
+            e.close();
+        }
+        dir.close();
+    }
+    vspiToTouch();
+    for (int i = 1; i < g_iqCount; i++) {          // insertion sort by seq asc
+        IqFile k = g_iqList[i]; int j = i - 1;
+        while (j >= 0 && g_iqList[j].seq > k.seq) { g_iqList[j + 1] = g_iqList[j]; j--; }
+        g_iqList[j + 1] = k;
+    }
+}
+
+static void iqCapsRecRect(int& x, int& y, int& w, int& h) {
+    w = 64; h = kCornerBtnH; x = tft.width() - w - 6; y = kCornerBtnY;
+}
+static void iqCapsListGeom(int& listTop, int& rowH, int& gap,
+                           int& lx, int& lw, int& visible) {
+    listTop = kCornerBtnY + kCornerBtnH + 10; rowH = 26; gap = 4;
+    lx = 8; lw = tft.width() - 16;
+    visible = (tft.height() - listTop - 8) / (rowH + gap);
+    if (visible < 1) visible = 1;
+}
+
+static void drawIqCaptures() {
+    tft.fillScreen(color::BG);
+    drawCornerHome();
+    drawGlowTitle("Captures", tft.width() / 2, kCornerBtnY + kCornerBtnH / 2, 4);
+    { int rx, ry, rw, rh; iqCapsRecRect(rx, ry, rw, rh);
+      drawGlowButton(rx, ry, rw, rh, "Rec", true, 2); }
+    int listTop, rowH, gap, lx, lw, visible;
+    iqCapsListGeom(listTop, rowH, gap, lx, lw, visible);
+    if (g_iqCount == 0) {
+        tft.setTextColor(color::DIM, color::BG);
+        tft.setTextDatum(MC_DATUM);
+        tft.drawString("No captures -- tap Rec", tft.width() / 2, tft.height() / 2, 2);
+        tft.setTextDatum(TL_DATUM);
+        return;
+    }
+    for (int r = 0; r < visible && (g_iqScroll + r) < g_iqCount; r++) {
+        IqFile& f = g_iqList[g_iqScroll + r];
+        char lbl[40];
+        snprintf(lbl, sizeof(lbl), "iq%04d   %luKB   %luk smp",
+                 f.seq, (unsigned long)(f.bytes / 1024),
+                 (unsigned long)((f.bytes / 2) / 1000));
+        drawGlowButton(lx, listTop + r * (rowH + gap), lw, rowH, lbl, true, 2);
+    }
+    if (g_iqCount > visible) {
+        int shown = (g_iqScroll + visible < g_iqCount) ? g_iqScroll + visible : g_iqCount;
+        char s[32]; snprintf(s, sizeof(s), "%d-%d/%d  (tap below to page)",
+                             g_iqScroll + 1, shown, g_iqCount);
+        tft.setTextColor(color::MID, color::BG);
+        tft.setTextDatum(BC_DATUM);
+        tft.drawString(s, tft.width() / 2, tft.height() - 3, 1);
+    }
+    tft.setTextDatum(TL_DATUM);                     // re-assert (datum-leak guard)
+}
+
+static bool iqCapsTouch(int x, int y) {
+    int rx, ry, rw, rh; iqCapsRecRect(rx, ry, rw, rh);
+    if (x >= rx - 4 && x < rx + rw + 4 && y >= ry - 4 && y < ry + rh + 4) {
+        g_iqCapReq = true; return false;            // loopTask runs the capture
+    }
+    int listTop, rowH, gap, lx, lw, visible;
+    iqCapsListGeom(listTop, rowH, gap, lx, lw, visible);
+    for (int r = 0; r < visible && (g_iqScroll + r) < g_iqCount; r++) {
+        int ry2 = listTop + r * (rowH + gap);
+        if (x >= lx && x < lx + lw && y >= ry2 && y < ry2 + rowH) {
+            g_iqViewReq = g_iqList[g_iqScroll + r].seq;   // loopTask replays it
+            return false;
+        }
+    }
+    if (g_iqCount > visible && y > tft.height() - 24) {    // page down (wraps)
+        g_iqScroll += visible;
+        if (g_iqScroll >= g_iqCount) g_iqScroll = 0;
+        return true;
+    }
+    return false;
+}
+#endif  // classic-only Captures screen
+
 static void renderCurrentScreen() {
     switch (g_screen) {
         case Screen::HOME:     drawHome();              break;
@@ -5255,6 +5385,9 @@ static void renderCurrentScreen() {
 #endif
         case Screen::CALL_EDIT:drawCallEditScreen();    break;
         case Screen::SETTINGS: drawSettingsScreen();    break;
+#if !defined(SIGNALHOUND_AWOK) && !defined(SIGNALHOUND_S3)
+        case Screen::CAPTURES: drawIqCaptures();        break;
+#endif
         default:               drawPlaceholder(g_screen); break;
     }
 }
@@ -5392,6 +5525,11 @@ static bool handleTouchOnce() {
             g_cfgDirty = true;
             return true;
         }
+#if !defined(SIGNALHOUND_AWOK) && !defined(SIGNALHOUND_S3)
+        if (g_screen == Screen::CAPTURES && iqCapsTouch(x, y)) {
+            return true;
+        }
+#endif
         if (g_screen == Screen::TRANSMIT && transmitTouch(x, y)) {
             g_cfgDirty = true;
             return true;
@@ -5562,6 +5700,13 @@ static void uiTask(void*) {
         // Bulk SD op in progress: VSPI is held on the SD pins. Do not poll
         // touch (it would re-mux VSPI mid-transfer and corrupt the write).
         if (g_sdBusy) { vTaskDelay(pdMS_TO_TICKS(20)); continue; }
+#if !defined(SIGNALHOUND_AWOK) && !defined(SIGNALHOUND_S3)
+        if (g_iqRescan) {                 // a capture just finished: refresh list
+            g_iqRescan = false;
+            scanIqFiles();
+            if (g_screen == Screen::CAPTURES) renderCurrentScreen();
+        }
+#endif
         bool navChanged = handleTouchOnce();
         if (navChanged || g_screen != g_screenLast) {
             renderCurrentScreen();
@@ -7174,6 +7319,20 @@ void cwTask(void*) {
 
 void loop() {
     cliPoll();
+#if !defined(SIGNALHOUND_AWOK) && !defined(SIGNALHOUND_S3)
+    // Captures screen requests run here on loopTask (iqcap uses g_sdBusy to
+    // stand uiTask down; iqReplay suspends uiTask) -- never from the UI task,
+    // which would deadlock suspending itself.
+    if (g_iqCapReq) {
+        g_iqCapReq = false;
+        iqcapToSd(0, 16, g_wifiCh ? g_wifiCh : 6, 4096);   // 16 bursts @16 MS/s
+        g_iqRescan = true;                                 // uiTask refreshes list
+    }
+    if (g_iqViewReq >= 0) {
+        int n = g_iqViewReq; g_iqViewReq = -1;
+        iqReplay(n);                                        // restores screen after
+    }
+#endif
     static unsigned long last     = 0;
     static uint32_t      lastHits = 0;
     static unsigned long stuckMs  = 0;
