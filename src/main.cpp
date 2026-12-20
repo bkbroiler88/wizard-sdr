@@ -290,6 +290,7 @@ static Screen   g_prevScreen     = Screen::HOME;     // where Back returns to
 static FftFrame g_latestFrame    = {};
 static bool     g_haveFrame      = false;
 static uint32_t g_lastFrameSeen  = 0;
+static TaskHandle_t g_uiTaskH    = nullptr;  // so iqview can suspend the UI task
 
 // Live-screen tuning. UI writes the "desired" fields; the RF task is the
 // only consumer of the driver and applies pending retunes between captures.
@@ -5703,7 +5704,7 @@ void setup() {
     g_radioMtx = xSemaphoreCreateMutex();
 
     xTaskCreatePinnedToCore(rfTask, "rf", 8192, nullptr, 2, nullptr, 0);
-    xTaskCreatePinnedToCore(uiTask, "ui", 8192, nullptr, 1, nullptr, 1);
+    xTaskCreatePinnedToCore(uiTask, "ui", 8192, nullptr, 1, &g_uiTaskH, 1);
     // cwTask MUST be on Core 1. Retested on Core 0 after PKT20 removal
     // (2026-10-10): rftest_init still hangs there, confirming the crash is
     // from cert_test's inter-task messaging to Espressif's wifi task
@@ -6060,6 +6061,87 @@ static void sdBench(uint32_t mhz) {
                   (unsigned long)wms, wms ? (float)total / (float)wms : 0.0f,
                   (unsigned long)rms, rms ? (float)total / (float)rms : 0.0f, mism,
                   mism ? "** CORRUPT **" : "(clean)");
+}
+
+// On-device viewer: replay a saved iqNNNN.cs8 through the live FFT+waterfall
+// renderer on the TFT -- a mini inspectrum, no PC needed. The UI task is
+// suspended so this (loopTask) is the sole user of VSPI (SD) and HSPI (display);
+// each N-sample window is FFT'd and drawn via the existing drawLiveFrame path.
+static void iqReplay(int seq) {
+    if (!g_sdMounted) { Serial.println("err iqview: SD not mounted"); return; }
+    char dpath[48];
+    snprintf(dpath, sizeof(dpath), "/signalhound/iq/iq%04d.cs8", seq);
+
+    bool prevRec = g_recordOn;  g_recordOn  = false;   // don't log events while replaying
+    bool prevPause = g_rfProbePause; g_rfProbePause = true;
+    vTaskDelay(pdMS_TO_TICKS(150));                     // let rfTask reach its paused branch
+    if (g_uiTaskH) vTaskSuspend(g_uiTaskH);            // we own the display + bus now
+    Screen prevScreen = g_screen;
+    g_screen = Screen::LIVE;
+    renderCurrentScreen();
+
+    vspiToSd();
+    File f = SD.open(dpath, FILE_READ);
+    if (!f) {
+        Serial.printf("err iqview: open %s\n", dpath);
+        vspiToTouch();
+        g_screen = prevScreen; renderCurrentScreen();
+        if (g_uiTaskH) vTaskResume(g_uiTaskH);
+        g_rfProbePause = prevPause; g_recordOn = prevRec;
+        return;
+    }
+    const int N = 128;
+    uint8_t cs[N * 2];
+    float   re[N], im[N], lp[N];
+    FftFrame fr = {}; fr.fftN = N;
+    uint32_t frames = 0;
+    size_t fsz = f.size();
+    Serial.printf("iqview %s: %u bytes, N=%d, ~%u frames\n",
+                  dpath, (unsigned)fsz, N, (unsigned)(fsz / (N * 2)));
+    while (f.available() >= N * 2) {
+        if ((int)f.read(cs, N * 2) != N * 2) break;
+        for (int i = 0; i < N; i++) {
+            re[i] = (float)(int8_t)cs[2 * i];
+            im[i] = (float)(int8_t)cs[2 * i + 1];
+        }
+        float sI = 0, sQ = 0;
+        for (int i = 0; i < N; i++) { sI += re[i]; sQ += im[i]; }
+        float mI = sI / N, mQ = sQ / N;
+        for (int i = 0; i < N; i++) { re[i] -= mI; im[i] -= mQ; }
+        for (int i = 0; i < N; i++) {
+            float w = 0.5f * (1.0f - cosf(2.0f * (float)M_PI * i / (N - 1)));
+            re[i] *= w; im[i] *= w;
+        }
+        fftN(re, im, N);
+        float lpMin = 1e9f;
+        for (int k = 0; k < N; k++) {
+            float p = re[k] * re[k] + im[k] * im[k];
+            float l = (p > 1.0f) ? log2f(p) : 0.0f;
+            lp[k] = l; if (l < lpMin) lpMin = l;
+        }
+        float baseline = lpMin + kFloorMargin;
+        uint8_t pk = 0, pkBin = 0;
+        for (int k = 0; k < N; k++) {
+            float d = lp[k] - baseline; if (d < 0.0f) d = 0.0f;
+            int code = (int)(d * kCodePerLog2); if (code > 255) code = 255;
+            int sh = (k + N / 2) % N;             // fftshift: DC center
+            fr.bins[sh] = (uint8_t)code;
+            if (fr.bins[sh] > pk) { pk = fr.bins[sh]; pkBin = (uint8_t)sh; }
+        }
+        notchDc(fr.bins, N);
+        fr.peakBin = pkBin;
+        fr.peakDbm = -100 + (int16_t)((pk * 70) / 255);
+        fr.seq = frames++;
+        g_latestFrame = fr; g_haveFrame = true;
+        drawLiveFrame(0);                          // HSPI only; VSPI stays on SD
+        vTaskDelay(pdMS_TO_TICKS(40));             // watchable waterfall pace
+    }
+    f.close();
+    vspiToTouch();
+    g_screen = prevScreen; renderCurrentScreen();
+    if (g_uiTaskH) vTaskResume(g_uiTaskH);
+    g_rfProbePause = prevPause; g_recordOn = prevRec;
+    Serial.printf("ok iqview: %lu frames drawn\n", (unsigned long)frames);
 }
 #endif  // classic-only SD capture
 
@@ -6880,15 +6962,21 @@ static void cliExec(char* line) {
         iqcapToSd((uint8_t)clk, nb, (uint8_t)ch, per);
         return;
     }
-    // Bench the SD SPI clock:  sdbench <mhz>   (write+read 256 KB, verify, time)
+    // Bench the current SD mount:  sdbench   (write+read 256 KB, verify, time)
     if (!strcmp(tok, "sdbench")) {
         int mhz = arg(20);
         sdBench((uint32_t)mhz);
         return;
     }
+    // View a saved capture on the TFT:  iqview <n>   (replays iqNNNN.cs8)
+    if (!strcmp(tok, "iqview")) {
+        int n = arg(0);
+        iqReplay(n);
+        return;
+    }
 #else
-    if (!strcmp(tok, "iqcap") || !strcmp(tok, "sdbench")) {
-        Serial.println("err: SD I/Q capture is classic-only");
+    if (!strcmp(tok, "iqcap") || !strcmp(tok, "sdbench") || !strcmp(tok, "iqview")) {
+        Serial.println("err: SD I/Q capture/view is classic-only");
         return;
     }
 #endif
