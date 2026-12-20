@@ -890,6 +890,14 @@ static bool    g_hopTabPrimed       = false;
 // the RAM ring so the user sees history after a reboot.
 static bool     g_sdMounted = false;
 static uint32_t g_sdCapTotal = 0;    // total events written to SD this session + loaded
+// SD SPI clock. cyd28 SD hardware benches CRC-clean to 40 MHz and plateaus at
+// 20 MHz (see memory sd-clock-bench). Mount tries this, falls back to 4 MHz on
+// failure; `sdbench` verifies write integrity on THIS board's muxed-VSPI path.
+static uint32_t g_sdFreqHz = 20000000;
+// Set while a bulk SD op (iqcap/sdbench) holds VSPI on the SD pins. uiTask then
+// skips touch polling, which would otherwise re-mux VSPI mid-transfer (touch
+// and SD share the one VSPI peripheral) and corrupt the write.
+static volatile bool g_sdBusy = false;
 static const char* kCapDir  = "/signalhound";
 static const char* kCapFile = "/signalhound/captures.bin";
 static const uint32_t kSdCapMagic = 0x41434853;   // 'SHCA' LE
@@ -951,12 +959,20 @@ static void tryMountSd() {
     g_vspiBus = spiStartBus(VSPI, SPI_CLOCK_DIV16, SPI_MODE0, SPI_MSBFIRST);
     g_curSck = kSdSck; g_curMiso = kSdMiso; g_curMosi = kSdMosi;
 
-    bool ok = SD.begin(kSdCs, sdSpi, 4000000);
+    bool ok = SD.begin(kSdCs, sdSpi, g_sdFreqHz);
+    if (!ok && g_sdFreqHz != 4000000) {
+        Serial.printf("[sd] mount @%luMHz failed, retry @4MHz\n",
+                      (unsigned long)(g_sdFreqHz / 1000000));
+        SD.end();
+        g_sdFreqHz = 4000000;
+        ok = SD.begin(kSdCs, sdSpi, g_sdFreqHz);
+    }
     if (!ok) {
         Serial.println("[sd] mount failed");
         vspiToTouch();
         return;
     }
+    Serial.printf("[sd] SPI clock %lu MHz\n", (unsigned long)(g_sdFreqHz / 1000000));
     uint8_t t = SD.cardType();
     if (t == CARD_NONE) {
         Serial.println("[sd] card type NONE");
@@ -5542,6 +5558,9 @@ static void persistBootDest(uint8_t dest) {
 
 static void uiTask(void*) {
     for (;;) {
+        // Bulk SD op in progress: VSPI is held on the SD pins. Do not poll
+        // touch (it would re-mux VSPI mid-transfer and corrupt the write).
+        if (g_sdBusy) { vTaskDelay(pdMS_TO_TICKS(20)); continue; }
         bool navChanged = handleTouchOnce();
         if (navChanged || g_screen != g_screenLast) {
             renderCurrentScreen();
@@ -5808,6 +5827,241 @@ extern "C" {
 }
 
 #include "esp_wifi.h"
+
+#if !defined(SIGNALHOUND_AWOK) && !defined(SIGNALHOUND_S3)
+// ===== Phase 1: I/Q snapshot capture to SD (classic only) ====================
+// The RX dump engine fills the 64 KB SRAM bank in microseconds; SD at 20 MHz
+// offloads at ~1 MB/s. So capture is SNAPSHOT: each burst is gap-free up to
+// 16380 samples (~1 ms @16 MS/s); bursts are time-gapped by the SD write.
+// Output: /signalhound/iq/iqNNNN.cs8 (interleaved int8 I/Q) + SigMF sidecar.
+
+static int sdbNextIqSeq() {
+    char p[48];
+    for (int n = 0; n < 10000; n++) {
+        snprintf(p, sizeof(p), "/signalhound/iq/iq%04d.cs8", n);
+        if (!SD.exists(p)) return n;
+    }
+    return 0;
+}
+
+// Dual-core pipeline: a Core-0 producer acquires bursts into a RAM ring; the
+// Core-1 consumer (the CLI call) converts them to cs8 and writes SD. Overlaps
+// the microsecond acquire with the ~ms SD write, and keeps RF work on Core 0 /
+// SD+paint on Core 1 per the project convention.
+#define IQ_RING_MAX 4
+struct IqCap {
+    uint32_t*     buf[IQ_RING_MAX];
+    volatile bool slotOk[IQ_RING_MAX];
+    int           ring, perBurst, nbursts;
+    uint8_t       clockIdx;
+    QueueHandle_t freeQ, fullQ;
+    volatile uint32_t acqFail;
+};
+static void iqProducerTask(void* arg) {
+    IqCap* s = (IqCap*)arg;
+    for (int b = 0; b < s->nbursts; b++) {
+        int idx;
+        if (xQueueReceive(s->freeQ, &idx, pdMS_TO_TICKS(5000)) != pdTRUE) break;
+        uint32_t us = 0;
+        s->slotOk[idx] = espSdrAcquireBurst(s->buf[idx], (size_t)s->perBurst,
+                                            s->clockIdx, &us);
+        if (!s->slotOk[idx]) s->acqFail++;
+        xQueueSend(s->fullQ, &idx, portMAX_DELAY);
+    }
+    int end = -1; xQueueSend(s->fullQ, &end, portMAX_DELAY);
+    vTaskDelete(nullptr);
+}
+
+static void iqcapToSd(uint8_t clockIdx, int nbursts, uint8_t ch, int perBurst) {
+    if (!g_sdMounted)  { Serial.println("err iqcap: SD not mounted"); return; }
+    if (!espSdrReady()){ Serial.println("err iqcap: SDR not ready");  return; }
+    if (clockIdx > 2)  { Serial.println("err iqcap: clk 0=16 1=80 2=40 MS/s"); return; }
+    if (perBurst < 256)  perBurst = 4096;         // dual-core default
+    if (perBurst > 8192) perBurst = 8192;         // cap so the ring fits heap
+    if (nbursts  < 1)    nbursts  = 1;
+
+    const uint32_t fsTab[3] = { 16000000u, 80000000u, 40000000u };
+    uint32_t fs       = fsTab[clockIdx];
+    uint8_t  useCh    = ch ? ch : g_wifiCh;
+    uint32_t centerHz = (uint32_t)(2407 + (int)useCh * 5) * 1000000u;
+
+    // Adaptive ring: keep ring*perBurst*4 within a ~64 KB heap budget, min 2 so
+    // the acquire always overlaps the SD write. Shrink perBurst and retry if the
+    // heap can't hand out contiguous blocks (fragmentation can block a 32 KB
+    // alloc even with >100 KB free).
+    IqCap s = {};
+    s.nbursts = nbursts; s.clockIdx = clockIdx;
+    bool allocated = false;
+    while (perBurst >= 1024) {
+        int ring = 65536 / (perBurst * 4);
+        if (ring > IQ_RING_MAX) ring = IQ_RING_MAX;
+        if (ring < 2) ring = 2;
+        int i = 0; bool ok = true;
+        for (; i < ring; i++) {
+            s.buf[i] = (uint32_t*)malloc((size_t)perBurst * sizeof(uint32_t));
+            if (!s.buf[i]) { ok = false; break; }
+        }
+        if (ok) { s.ring = ring; s.perBurst = perBurst; allocated = true; break; }
+        for (int k = 0; k < i; k++) free(s.buf[k]);
+        perBurst /= 2;                            // too fragmented: try smaller
+    }
+    if (!allocated) { Serial.println("err iqcap: no heap (largest block too small)"); return; }
+    s.freeQ = xQueueCreate(s.ring, sizeof(int));
+    s.fullQ = xQueueCreate(s.ring + 1, sizeof(int));
+    for (int i = 0; i < s.ring; i++) xQueueSend(s.freeQ, &i, 0);
+
+    g_sdBusy = true;                              // uiTask stands down (no touch mux)
+    bool prevPause = g_rfProbePause;
+    g_rfProbePause = true;                        // pause Core-0 rfTask producer
+    vTaskDelay(pdMS_TO_TICKS(200));
+    if (ch) espSdrSetChannel(ch);
+
+    vspiToSd();                                   // VSPI -> SD for the whole session
+    if (!SD.exists("/signalhound/iq")) SD.mkdir("/signalhound/iq");
+    int  seq = sdbNextIqSeq();
+    char dpath[48], mpath[56];
+    snprintf(dpath, sizeof(dpath), "/signalhound/iq/iq%04d.cs8", seq);
+    snprintf(mpath, sizeof(mpath), "/signalhound/iq/iq%04d.sigmf-meta", seq);
+
+    File fd = SD.open(dpath, FILE_WRITE);
+    if (!fd) {
+        Serial.printf("err iqcap: open %s\n", dpath);
+        vspiToTouch(); g_rfProbePause = prevPause; g_sdBusy = false;
+        for (int i = 0; i < s.ring; i++) free(s.buf[i]);
+        vQueueDelete(s.freeQ); vQueueDelete(s.fullQ);
+        return;
+    }
+
+    // Launch the Core-0 producer; THIS task is the Core-1 consumer below.
+    xTaskCreatePinnedToCore(iqProducerTask, "iqprod", 4096, &s, 3, nullptr, 0);
+
+    uint32_t t0 = millis();
+    uint32_t totalSamp = 0, okBursts = 0;
+    int8_t   cs[512];                             // 256 I/Q pairs per flush
+    int16_t  pkI = 0, pkQ = 0;                    // |I|,|Q| peaks (full-scale +-512)
+    uint64_t sqSum = 0;                           // sum(I^2+Q^2) for RMS
+    for (;;) {
+        int idx;
+        xQueueReceive(s.fullQ, &idx, portMAX_DELAY);
+        if (idx < 0) break;                       // producer's end sentinel
+        if (s.slotOk[idx]) {
+            uint32_t* bb = s.buf[idx];
+            for (int i = 0; i < perBurst; ) {
+                int chunk = perBurst - i; if (chunk > 256) chunk = 256;
+                for (int j = 0; j < chunk; j++) {
+                    uint32_t w = bb[i + j];
+                    int16_t I = (int16_t)((w >> 2)  & 0x3ff);
+                    int16_t Q = (int16_t)((w >> 12) & 0x3ff);
+                    if (I & 0x200) I |= 0xfc00;   // sign-extend 10-bit
+                    if (Q & 0x200) Q |= 0xfc00;
+                    int16_t aI = I < 0 ? -I : I; if (aI > pkI) pkI = aI;
+                    int16_t aQ = Q < 0 ? -Q : Q; if (aQ > pkQ) pkQ = aQ;
+                    sqSum += (uint32_t)((int32_t)I * I + (int32_t)Q * Q);
+                    cs[2 * j]     = (int8_t)(I >> 2);  // 10-bit signed -> 8-bit
+                    cs[2 * j + 1] = (int8_t)(Q >> 2);
+                }
+                fd.write((const uint8_t*)cs, (size_t)chunk * 2);
+                i += chunk;
+            }
+            totalSamp += perBurst; okBursts++;
+        }
+        xQueueSend(s.freeQ, &idx, 0);             // hand the slot back to producer
+        if ((okBursts & 15) == 0) {
+            Serial.printf("[iqcap] %lu/%d\r", (unsigned long)okBursts, nbursts);
+            fd.flush();
+        }
+    }
+    fd.close();
+    uint32_t elapsedMs = millis() - t0;
+
+    // SigMF sidecar. core:dataset keeps the data file's .cs8 name.
+    File fm = SD.open(mpath, FILE_WRITE);
+    if (fm) {
+        char meta[640]; char ds[24];
+        snprintf(ds, sizeof(ds), "iq%04d.cs8", seq);
+        int off = snprintf(meta, sizeof(meta),
+            "{\n  \"global\": {\n"
+            "    \"core:datatype\": \"ci8\",\n"
+            "    \"core:sample_rate\": %lu,\n"
+            "    \"core:version\": \"1.0.0\",\n"
+            "    \"core:dataset\": \"%s\",\n"
+            "    \"core:hw\": \"Wizards SDR classic ESP32 (CYD)\",\n"
+            "    \"core:description\": \"snapshot I/Q: %d bursts x %d samples; gap-free within a burst, time-gapped between; uncalibrated magnitude\"\n"
+            "  },\n  \"captures\": [\n    { \"core:sample_start\": 0, \"core:frequency\": %lu }\n  ],\n  \"annotations\": []\n}\n",
+            (unsigned long)fs, ds, nbursts, perBurst, (unsigned long)centerHz);
+        if (off > 0) fm.write((const uint8_t*)meta, (size_t)off);
+        fm.close();
+    }
+
+    vspiToTouch();
+    g_rfProbePause = prevPause;
+    vTaskDelay(pdMS_TO_TICKS(10));                // let the producer finish exiting
+    for (int i = 0; i < s.ring; i++) free(s.buf[i]);
+    vQueueDelete(s.freeQ); vQueueDelete(s.fullQ);
+    g_sdBusy = false;
+
+    uint32_t bytes = totalSamp * 2;
+    float    kbps  = elapsedMs ? (float)bytes / (float)elapsedMs : 0.0f;
+    if (s.acqFail) Serial.printf("[iqcap] %lu acquire fails\n", (unsigned long)s.acqFail);
+    Serial.printf("\nok iqcap %s (ring=%d, dual-core)\n", dpath, s.ring);
+    Serial.printf("   %lu bursts x %d samp @%lu MS/s, center %lu Hz, %lu B in %lu ms (~%.0f KB/s)\n",
+                  (unsigned long)okBursts, perBurst, (unsigned long)(fs / 1000000),
+                  (unsigned long)centerHz, (unsigned long)bytes,
+                  (unsigned long)elapsedMs, kbps);
+    double rms = totalSamp ? sqrt((double)sqSum / (2.0 * (double)totalSamp)) : 0.0;
+    Serial.printf("   I/Q peak=+-%d/+-%d  rms=%.1f  (full-scale +-512; nonzero => real signal)\n",
+                  (int)pkI, (int)pkQ, rms);
+    Serial.printf("   sidecar %s  (open .cs8 as interleaved int8 / ci8)\n", mpath);
+}
+
+// Benchmark the CURRENT SD mount: write+read 256 KB, verify byte-identical.
+// We deliberately do NOT call SD.end()/SD.begin() to switch clocks -- toggling
+// the SD re-init wedges the card until a physical power cycle. The operational
+// clock (g_sdFreqHz, set at mount) is what we report; to try another clock,
+// change the mount default and reboot.
+static void sdBench(uint32_t mhz) {
+    (void)mhz;
+    if (!g_sdMounted) { Serial.println("err sdbench: SD not mounted"); return; }
+    g_sdBusy = true;                              // uiTask stands down (no touch mux)
+    vTaskDelay(pdMS_TO_TICKS(20));
+    vspiToSd();
+    const int CH = 4096, NCHUNKS = 64;            // 256 KB
+    uint8_t* bw = (uint8_t*)malloc(CH);
+    uint8_t* br = (uint8_t*)malloc(CH);
+    if (!bw || !br) { Serial.println("sdbench: no heap"); free(bw); free(br);
+                      vspiToTouch(); g_sdBusy = false; return; }
+    const char* tp = "/signalhound/sdbench.bin";
+    File f = SD.open(tp, FILE_WRITE);
+    if (!f) { Serial.println("sdbench: open failed"); free(bw); free(br);
+              vspiToTouch(); g_sdBusy = false; return; }
+    uint32_t t0 = millis();
+    for (int c = 0; c < NCHUNKS; c++) {
+        for (int i = 0; i < CH; i++) bw[i] = (uint8_t)((i + c) & 0xff);
+        f.write(bw, CH);
+    }
+    f.flush(); f.close();
+    uint32_t wms = millis() - t0;
+    f = SD.open(tp, FILE_READ);
+    uint32_t t1 = millis();
+    int mism = 0;
+    for (int c = 0; c < NCHUNKS; c++) {
+        int n = f.read(br, CH);
+        for (int i = 0; i < n; i++) if (br[i] != (uint8_t)((i + c) & 0xff)) mism++;
+    }
+    f.close();
+    uint32_t rms = millis() - t1;
+    SD.remove(tp);
+    free(bw); free(br);
+    vspiToTouch();
+    g_sdBusy = false;
+    uint32_t total = (uint32_t)CH * NCHUNKS;
+    Serial.printf("sdbench @%luMHz (mount clock): write %lu KB %lu ms (%.0f KB/s), read %lu ms (%.0f KB/s), mism=%d %s\n",
+                  (unsigned long)(g_sdFreqHz / 1000000), (unsigned long)(total / 1024),
+                  (unsigned long)wms, wms ? (float)total / (float)wms : 0.0f,
+                  (unsigned long)rms, rms ? (float)total / (float)rms : 0.0f, mism,
+                  mism ? "** CORRUPT **" : "(clean)");
+}
+#endif  // classic-only SD capture
 
 static void cliExec(char* line) {
     // Lightweight tokenization
@@ -6618,6 +6872,26 @@ static void cliExec(char* line) {
         Serial.println("ok regdump");
         return;
     }
+#if !defined(SIGNALHOUND_AWOK) && !defined(SIGNALHOUND_S3)
+    // I/Q snapshot capture to SD:  iqcap <clk> <nbursts> [ch] [samplesPerBurst]
+    //   clk: 0=16 1=80 2=40 MS/s | ch 0=keep current | perBurst default 8192, max 16380
+    if (!strcmp(tok, "iqcap")) {
+        int clk = arg(0), nb = arg(8), ch = arg(0), per = arg(4096);
+        iqcapToSd((uint8_t)clk, nb, (uint8_t)ch, per);
+        return;
+    }
+    // Bench the SD SPI clock:  sdbench <mhz>   (write+read 256 KB, verify, time)
+    if (!strcmp(tok, "sdbench")) {
+        int mhz = arg(20);
+        sdBench((uint32_t)mhz);
+        return;
+    }
+#else
+    if (!strcmp(tok, "iqcap") || !strcmp(tok, "sdbench")) {
+        Serial.println("err: SD I/Q capture is classic-only");
+        return;
+    }
+#endif
     Serial.printf("err unknown '%s' -- try 'help'\n", tok);
 }
 
