@@ -353,6 +353,9 @@ static bool              g_agc         = true;     // legacy mirror for the LIVE
 // call while this is set, or acquireBurst will yank the chip back to RX
 // and kill the CW emission after a few scan cycles.
 static volatile bool g_cwActive = false;
+// Stage-1 dactrig probe: when set, rfTask stops touching the radio + dump
+// engine so the CLI probe has exclusive control. Set by `rfpause 1`.
+static volatile bool g_rfProbePause = false;
 
 // Forward decls for vendored cert_test (librftest.a from esp-phy-lib @ IDF v5.5).
 // The full extern "C" block is further down near the serial CLI; these forward
@@ -1612,7 +1615,7 @@ static void rfTask(void*) {
         // While CW TX is active, do NOT touch the radio -- any RX setup
         // (retune, AGC, or acquireBurst) will stomp the TX path and kill
         // the on-air tone. Just sleep and let the UI continue to tick.
-        if (g_cwActive) {
+        if (g_cwActive || g_rfProbePause) {
             vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }
@@ -6519,6 +6522,100 @@ static void cliExec(char* line) {
         rom_pbus_xpd_rx_on(1);
         rom_set_rxclk_en(1);
         Serial.println("ok raw_cw_off");
+        return;
+    }
+    // --- Stage 1: classic dactrig write-sweep (RF!) ----------------------
+    // Hypothesis: the classic DUMP engine (ctrl 0x60033d90, bank 0x3ffe8000,
+    // DPORT dump-mode at 0x3ff000a8 bits[6:5]) might have an unused MODE that
+    // plays RAM->DAC (TX) instead of ADC->RAM (RX capture). We prime the bank
+    // with an I/Q tone, key the carrier, then sweep the two candidate mode
+    // fields and watch a HackRF for an offset spike. rfpause stops the Core-0
+    // RX task so it isn't fighting us for the engine.
+    //   rfpause 0|1
+    //   dacprime [ncycles]           -- fill 0x3ffe8000 (4096 words) w/ tone
+    //   dactry <dpmode> <ctrlmode> [count]  -- set DPORT mode + DUMP_CTRL, run
+    //   dacstop
+    if (!strcmp(tok, "rfpause")) {
+        int v = arg(1);
+        g_rfProbePause = (v != 0);
+        Serial.printf("ok rfpause %d\n", (int)g_rfProbePause);
+        return;
+    }
+    if (!strcmp(tok, "dacprime")) {
+        int ncyc = arg(64);                       // cycles across the buffer
+        const unsigned N = 4096;
+        volatile uint32_t* bank = (volatile uint32_t*)0x3ffe8000u;
+        for (unsigned i = 0; i < N; i++) {
+            float ph = 2.0f * 3.14159265f * (float)ncyc * (float)i / (float)N;
+            int I = (int)(400.0f * cosf(ph));     // 10-bit signed, ~0.8 FS
+            int Q = (int)(400.0f * sinf(ph));
+            uint32_t w = ((uint32_t)(I & 0x3ff)) | (((uint32_t)(Q & 0x3ff)) << 10);
+            bank[i] = w;
+        }
+        Serial.printf("ok dacprime N=%u ncyc=%d (I[9:0] Q[19:10] @0x3ffe8000)\n",
+                      N, ncyc);
+        return;
+    }
+    if (!strcmp(tok, "dactry")) {
+        int dpmode  = arg(3);                     // DPORT dump-mode [6:5], 0..3
+        int ctrlmd  = arg(0);                     // DUMP_CTRL [31:28], 0..15
+        int count   = arg(4096);
+        volatile uint32_t* DPORT_SEL  = (volatile uint32_t*)0x3ff000a8u;
+        volatile uint32_t* DUMP_C     = (volatile uint32_t*)0x60033d90u;
+        volatile uint32_t* DUMP_BYTES = (volatile uint32_t*)0x60033dc4u;
+        uint32_t sel = *DPORT_SEL;
+        *DPORT_SEL = (sel & ~(0x3u << 5)) | (((uint32_t)dpmode & 0x3u) << 5);
+        *DUMP_BYTES = 0x03020100u;                // 4 distinct byte lanes
+        uint32_t ctrl = (uint32_t)(count - 1)
+                      | (((uint32_t)ctrlmd & 0xf) << 28)
+                      | (1u << 31);               // enable
+        *DUMP_C = ctrl;
+        *DUMP_C = ctrl | (1u << 19);              // one-shot trigger
+        *DUMP_C = ctrl;
+        Serial.printf("ok dactry dp=%d ctrl=%d count=%d -> DUMP_CTRL=0x%08lx DPORT_SEL=0x%08lx\n",
+                      dpmode, ctrlmd, count, (unsigned long)*DUMP_C,
+                      (unsigned long)*DPORT_SEL);
+        return;
+    }
+    if (!strcmp(tok, "dacstop")) {
+        volatile uint32_t* DUMP_C    = (volatile uint32_t*)0x60033d90u;
+        volatile uint32_t* DPORT_SEL = (volatile uint32_t*)0x3ff000a8u;
+        *DUMP_C = 0;
+        *DPORT_SEL = *DPORT_SEL & ~(0x3u << 5);   // dump-mode back to 0
+        Serial.println("ok dacstop");
+        return;
+    }
+    // --- Stage 0 of the classic dactrig probe: READ-ONLY register mapping. ---
+    // The dump-control engine we use for RX capture lives at 0x60033d90; the
+    // dump bank is 0x3ffe8000 (confirmed from librftest get_txdumpaddr). The
+    // open question is whether the dump-control block has an unused MODE that
+    // routes RAM->DAC (TX playback). Step 1 is just to SEE the block in idle /
+    // RX-capture / CW-tone states. Pure volatile reads, no writes, no RF.
+    //   reg <hexaddr>           : read one 32-bit register
+    //   regdump [start] [count] : dump a range (default dump-ctrl block)
+    if (!strcmp(tok, "reg")) {
+        char* a = strtok(nullptr, " \t");
+        if (!a) { Serial.println("err reg <hexaddr>"); return; }
+        uint32_t addr = (uint32_t)strtoul(a, nullptr, 0);
+        uint32_t v = *(volatile uint32_t*)addr;
+        Serial.printf("reg 0x%08lx = 0x%08lx\n", (unsigned long)addr, (unsigned long)v);
+        return;
+    }
+    if (!strcmp(tok, "regdump")) {
+        char* a = strtok(nullptr, " \t");
+        char* b = strtok(nullptr, " \t");
+        uint32_t start = a ? (uint32_t)strtoul(a, nullptr, 0) : 0x60033d50u;
+        uint32_t count = b ? (uint32_t)strtoul(b, nullptr, 0) : 32u;
+        if (count > 96) count = 96;
+        Serial.printf("regdump 0x%08lx x%lu:\n",
+                      (unsigned long)start, (unsigned long)count);
+        for (uint32_t i = 0; i < count; i++) {
+            uint32_t addr = start + i * 4;
+            uint32_t v = *(volatile uint32_t*)addr;
+            Serial.printf("  0x%08lx = 0x%08lx\n",
+                          (unsigned long)addr, (unsigned long)v);
+        }
+        Serial.println("ok regdump");
         return;
     }
     Serial.printf("err unknown '%s' -- try 'help'\n", tok);
