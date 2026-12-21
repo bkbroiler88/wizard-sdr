@@ -4672,6 +4672,10 @@ extern uint32_t txS3ActualHz();
 
 static uint16_t g_hamMhz  = 2320;   // 2320..2450
 static uint8_t  g_hamGain = 110;    // 64 strongest .. 127 weakest
+// TX_HAM "I/Q SSB" momentary keyer: touch sets the request, loop() fires the
+// burst off the UI task (it blocks for the dwell), g_iqKeyBusy drives the label.
+static volatile bool g_iqKeyReq  = false;
+static volatile bool g_iqKeyBusy = false;
 
 constexpr int kHamStepY   = 70;     // MHz stepper row
 constexpr int kHamGainY   = 120;    // gain stepper row
@@ -4713,10 +4717,20 @@ static void drawTxHamScreen() {
     tft.setTextColor(color::MID, color::BG);
     tft.drawString(g, tft.width() / 2, kHamGainY + sh / 2, 2);
 
-    // GO / STOP
-    drawGlowButton(10, kHamGoY, tft.width() - 20, kHamGoH, "", true, 2);
+    // Keyer row: CW carrier (toggle, left) + I/Q single-sideband test burst
+    // (momentary, right). The I/Q button is dimmed while the CW carrier is keyed.
+    const int goGap = 10;
+    const int goW   = (tft.width() - 20 - goGap) / 2;
+    const int cwX   = 10;
+    const int iqX   = cwX + goW + goGap;
+    drawGlowButton(cwX, kHamGoY, goW, kHamGoH, "", true, 2);
     tft.setTextColor(on ? color::ALERT_RED : color::OK_GREEN, color::BG);
-    tft.drawString(on ? "STOP" : "KEY", tft.width() / 2, kHamGoY + kHamGoH / 2, 4);
+    tft.drawString(on ? "CW STOP" : "CW KEY", cwX + goW / 2, kHamGoY + kHamGoH / 2, 2);
+    drawGlowButton(iqX, kHamGoY, goW, kHamGoH, "", !on, 2);
+    tft.setTextColor(g_iqKeyBusy ? color::ALERT_RED
+                                 : (on ? color::DIM : color::BRIGHT), color::BG);
+    tft.drawString(g_iqKeyBusy ? "KEYING" : "I/Q SSB",
+                   iqX + goW / 2, kHamGoY + kHamGoH / 2, 2);
 
     // Footer: licence + call-sign gate state
     tft.setTextDatum(MC_DATUM);
@@ -4763,16 +4777,24 @@ static bool txHamTouch(int tx, int ty) {
         g_hamGain = (uint8_t)v;
         return true;
     }
-    // KEY / STOP
-    if (ty >= kHamGoY && ty < kHamGoY + kHamGoH && tx >= 10 && tx < tft.width() - 10) {
-        if (on) {
-            txS3CarrierOff();
-        } else if (!g_callsign[0]) {
-            // gate: no call sign, do nothing but redraw (footer already warns)
-        } else {
-            txS3CarrierOn((uint32_t)g_hamMhz * 1000000u, g_hamGain);
+    // Keyer row: CW carrier (left) / I/Q single-sideband burst (right).
+    if (ty >= kHamGoY && ty < kHamGoY + kHamGoH) {
+        const int goGap = 10;
+        const int goW   = (tft.width() - 20 - goGap) / 2;
+        const int cwX   = 10;
+        const int iqX   = cwX + goW + goGap;
+        if (tx >= cwX && tx < cwX + goW) {                 // CW carrier toggle
+            if (on)                  txS3CarrierOff();
+            else if (!g_callsign[0]) { /* gated; footer warns */ }
+            else                     txS3CarrierOn((uint32_t)g_hamMhz * 1000000u, g_hamGain);
+            return true;
         }
-        return true;
+        if (tx >= iqX && tx < iqX + goW) {                 // I/Q SSB test burst
+            // Only when CW isn't keyed, a call sign is set, and not already busy.
+            // loop() fires it off the UI task (it blocks for the dwell).
+            if (!on && g_callsign[0] && !g_iqKeyBusy) g_iqKeyReq = true;
+            return true;
+        }
     }
     return false;
 }
@@ -5746,6 +5768,17 @@ static void uiTask(void*) {
                 renderCurrentScreen();
             }
         }
+#ifdef SIGNALHOUND_S3
+        // Keep the TX_HAM "I/Q SSB" button label in step with the burst state
+        // without a touch nudge (loop() flips g_iqKeyBusy around the burst).
+        {
+            static bool sLastIqBusy = false;
+            if (g_screen == Screen::TX_HAM && (bool)g_iqKeyBusy != sLastIqBusy) {
+                sLastIqBusy = g_iqKeyBusy;
+                renderCurrentScreen();
+            }
+        }
+#endif
 
         // Debounced config save: once a change is a few seconds idle, flush.
         if (g_cfgDirty && (millis() - g_cfgLastSaveMs) > 3000) {
@@ -7475,6 +7508,26 @@ void cwTask(void*) {
 
 void loop() {
     cliPoll();
+#ifdef SIGNALHOUND_S3
+    // TX_HAM "I/Q SSB" button -> fire a single-sideband test burst here on the
+    // loop task (it blocks for the dwell; must not run on the UI task). The LO is
+    // nudged off the band edges so both the +2 MHz line and its image stay inside
+    // 2320-2450. g_iqKeyBusy drives the on-screen label (uiTask redraws on flip).
+    if (g_iqKeyReq) {
+        g_iqKeyReq  = false;
+        g_iqKeyBusy = true;
+        extern bool txS3IqToneBurst(uint32_t, int, int, uint32_t, bool);
+        uint16_t loMhz = g_hamMhz;
+        if (loMhz < 2322) loMhz = 2322;
+        if (loMhz > 2448) loMhz = 2448;
+        bool pp = g_rfProbePause;
+        g_rfProbePause = true;
+        vTaskDelay(pdMS_TO_TICKS(150));
+        txS3IqToneBurst((uint32_t)loMhz * 1000000u, 2000000, 80, 4000, true);
+        g_rfProbePause = pp;
+        g_iqKeyBusy = false;
+    }
+#endif
 #if !defined(SIGNALHOUND_AWOK) && !defined(SIGNALHOUND_S3)
     // Captures screen requests run here on loopTask (iqcap uses g_sdBusy to
     // stand uiTask down; iqReplay suspends uiTask) -- never from the UI task,
