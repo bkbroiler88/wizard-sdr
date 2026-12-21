@@ -677,44 +677,126 @@ static int gfskVerify(const uint8_t* bits, int nbits, int sps, int total, int A,
     return match;
 }
 
-// Build + GFSK-modulate an ESB packet into bank 2 and self-verify (no emission).
-// Fixed defaults: addr E7E7E7E7E7, PID 0, no-ack 0, CRC-16, 1 Mbps, dev 160 kHz,
-// 40 Msps, amplitude 180.
-bool txS3EsbGenerate(const uint8_t* payload, int payLen) {
-    if (payLen < 0) payLen = 0;
-    if (payLen > 32) payLen = 32;
-    const uint8_t addr[5] = {0xE7, 0xE7, 0xE7, 0xE7, 0xE7};
-    const int addrLen = 5, pid = 0, noAck = 0, crcLen = 2, A = 180;
-    const double rateHz = 40000000.0, bitrate = 1000000.0, devHz = 160000.0;
-    const int sps = (int)(rateHz / bitrate);           // 40 samples/bit
+// Shared ESB plan + fill used by BOTH the non-radiating generator and the
+// keyable transmitter. The source bits live in a file-static so the verify
+// pass can read them back. ESB stays at 40 Msps (bank-length headroom); 1 Mbps
+// -> 40 samples/bit, 2 Mbps -> 20. 250 kbps would need 160 sps (overflows the
+// bank and the DAC has no slower clock here), so only 1M/2M are supported.
+static uint8_t g_esbBits[512];
+struct EsbPlan { int nbits, sps, total, A; uint16_t crc; };
 
-    static uint8_t bits[512];
+static bool esbFill(EsbPlan* pl, const uint8_t* addr, int addrLen,
+                    const uint8_t* payload, int payLen,
+                    int pid, int noAck, int crcLen, int bitrateKbps, int A) {
     uint16_t crc = 0;
-    int nbits = esbBuildBits(bits, (int)sizeof(bits), addr, addrLen,
+    int nbits = esbBuildBits(g_esbBits, (int)sizeof(g_esbBits), addr, addrLen,
                              payload, payLen, pid, noAck, crcLen, &crc);
-    if (nbits < 0) { Serial.println("[esb] frame too big"); return false; }
+    if (nbits < 0) return false;
+    const double rateHz = 40000000.0;
+    int sps = (int)(rateHz / ((double)bitrateKbps * 1000.0));
+    if (sps < 4) return false;
+    double dev = (bitrateKbps >= 2000) ? 320000.0 : 160000.0;
+    int total = gfskToBank2(g_esbBits, nbits, sps, dev, rateHz, A);
+    if (total < 0) return false;
+    pl->nbits = nbits; pl->sps = sps; pl->total = total; pl->A = A; pl->crc = crc;
+    return true;
+}
 
-    Serial.printf("[esb] frame: preamble=0x%02X addr=E7E7E7E7E7 "
-                  "PCF(len=%d pid=%d noack=%d) payload=%dB crc16=0x%04X -> %d bits\n",
-                  (addr[0] & 0x80) ? 0xAA : 0x55, payLen, pid, noAck, payLen, crc, nbits);
-    Serial.print("[esb] payload=");
-    for (int i = 0; i < payLen; i++) Serial.printf("%02X", payload[i]);
-    Serial.println();
+// NON-RADIATING: build + fill + self-verify (read-back demod + envelope). addr
+// NULL => default E7E7E7E7E7. bitrateKbps 1000 or 2000. No call-sign gate.
+bool txS3EsbGenerate(const uint8_t* payload, int payLen, int bitrateKbps,
+                     const uint8_t* addr, int addrLen) {
+    if (payLen < 0) payLen = 0; if (payLen > 32) payLen = 32;
+    static const uint8_t defAddr[5] = {0xE7, 0xE7, 0xE7, 0xE7, 0xE7};
+    if (!addr || addrLen < 3 || addrLen > 5) { addr = defAddr; addrLen = 5; }
+    if (bitrateKbps != 2000) bitrateKbps = 1000;
 
-    uint32_t savedOwner = *kSramOwner;                 // CPU owns bank while filling
-    int total = gfskToBank2(bits, nbits, sps, devHz, rateHz, A);
-    if (total < 0) { Serial.println("[esb] too many samples for one bank"); return false; }
+    EsbPlan pl;
+    uint32_t savedOwner = *kSramOwner;
+    if (!esbFill(&pl, addr, addrLen, payload, payLen, 0, 0, 2, bitrateKbps, 180)) {
+        Serial.println("[esb] frame/samples too big (shorter payload or 2 Mbps)");
+        return false;
+    }
+    Serial.printf("[esb] frame: preamble=0x%02X addr=", (addr[0] & 0x80) ? 0xAA : 0x55);
+    for (int i = 0; i < addrLen; i++) Serial.printf("%02X", addr[i]);
+    Serial.printf(" payload=%dB crc16=0x%04X -> %d bits\n", payLen, pl.crc, pl.nbits);
 
     int envBad = 0;
-    int match = gfskVerify(bits, nbits, sps, total, A, &envBad);
+    int match = gfskVerify(g_esbBits, pl.nbits, pl.sps, pl.total, pl.A, &envBad);
     *kSramOwner = savedOwner;
-    double us = (double)total / (rateHz / 1e6);
-    Serial.printf("[esb] GFSK %d Mbps dev %dkHz BT0.5: %d samples @ %d Msps = %.1f us; "
+    Serial.printf("[esb] GFSK %d kbps dev %dkHz BT0.5: %d samples @40Msps = %.1f us; "
                   "demod roundtrip %d/%d bits; envelope out-of-tol %d/%d\n",
-                  (int)(bitrate / 1e6), (int)(devHz / 1000), total, (int)(rateHz / 1e6),
-                  us, match, nbits, envBad, total);
-    bool ok = (match >= nbits - 1) && (envBad == 0);   // tolerate 1 edge bit
-    return ok;
+                  bitrateKbps, bitrateKbps >= 2000 ? 320 : 160, pl.total,
+                  pl.total / 40.0, match, pl.nbits, envBad, pl.total);
+    return (match >= pl.nbits - 1) && (envBad == 0);   // tolerate 1 edge bit
+}
+
+// KEYABLE: band-clamp (ESB sits at the LO), bring the TX chain up, fill the ESB
+// packet, fire it `repeats` times, tear down. The call-sign gate is enforced by
+// the CLI. EMITS RF -- requires a licence. addr NULL => default. 40 Msps path.
+bool txS3EsbTransmit(uint32_t loHz, const uint8_t* payload, int payLen,
+                     int bitrateKbps, const uint8_t* addr, int addrLen, int repeats) {
+    if (payLen < 0) payLen = 0; if (payLen > 32) payLen = 32;
+    static const uint8_t defAddr[5] = {0xE7, 0xE7, 0xE7, 0xE7, 0xE7};
+    if (!addr || addrLen < 3 || addrLen > 5) { addr = defAddr; addrLen = 5; }
+    if (bitrateKbps != 2000) bitrateKbps = 1000;
+    if (repeats < 1) repeats = 1; if (repeats > 1000) repeats = 1000;
+    if ((uint64_t)loHz + 1000000u > TX_MAX_HZ ||
+        (int64_t)loHz - 1000000 < (int64_t)TX_MIN_HZ) {
+        Serial.printf("[esb-tx] LO %lu +-1MHz leaves 13cm band (%lu..%lu)\n",
+                      (unsigned long)loHz, (unsigned long)TX_MIN_HZ,
+                      (unsigned long)TX_MAX_HZ);
+        return false;
+    }
+    if (!txS3IqBegin(loHz, 70, /*rate80=*/false)) return false;   // 40 Msps for ESB
+    EsbPlan pl;
+    if (!esbFill(&pl, addr, addrLen, payload, payLen, 0, 0, 2, bitrateKbps, 180)) {
+        txS3IqEnd(); return false;
+    }
+    Serial.printf("[esb-tx] LO=%lu %dkbps %d samples (%.1f us) crc=0x%04X x%d\n",
+                  (unsigned long)loHz, bitrateKbps, pl.total, pl.total / 40.0,
+                  pl.crc, repeats);
+    for (int r = 0; r < repeats; r++) {
+        iqFireOnce(pl.total);
+        if ((r & 0x1f) == 0x1f) vTaskDelay(1);         // yield ~every 32 packets
+    }
+    txS3IqEnd();
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// PHASE 2 groundwork: replay an interleaved cs8 (int8 I,Q) buffer into bank 2.
+// cs8 is +-127, written straight into the 10-bit field (peak 127 < 200 linear).
+// The SD *source* is pending S3 SDMMC bring-up (SD is disabled on this panel --
+// pins 18/19/23 collide with touch RST + USB); this is the reusable conversion.
+// ---------------------------------------------------------------------------
+int cs8FillBank2(const int8_t* buf, int nSamples) {
+    if (nSamples < 1) return -1;
+    if (nSamples > (int)IQ_MAX_WORDS) nSamples = IQ_MAX_WORDS;
+    for (int k = 0; k < nSamples; k++)
+        kBank2[k] = iqWord(buf[2 * k], buf[2 * k + 1]);
+    return nSamples;
+}
+
+// NON-RADIATING self-test of the cs8 replay path: synthesise a cs8 tone in RAM,
+// convert into bank 2, read back and verify bit-exact.
+bool txS3Cs8SelfTest() {
+    const int N = 2048;
+    static int8_t buf[2 * 2048];
+    for (int k = 0; k < N; k++) {
+        double ph = 2.0 * M_PI * (double)k / 32.0;     // 1/32-cycle complex tone
+        buf[2 * k]     = (int8_t)lround(100.0 * cos(ph));
+        buf[2 * k + 1] = (int8_t)lround(100.0 * sin(ph));
+    }
+    uint32_t savedOwner = *kSramOwner;
+    int n = cs8FillBank2(buf, N);
+    int bad = 0;
+    for (int k = 0; k < n; k++)
+        if (kBank2[k] != iqWord(buf[2 * k], buf[2 * k + 1])) bad++;
+    *kSramOwner = savedOwner;
+    Serial.printf("[cs8] replay self-test: %d/%d samples OK%s (SD source pending "
+                  "S3 SDMMC)\n", n - bad, n, bad ? "" : " (bit-exact)");
+    return bad == 0;
 }
 
 #endif  // SIGNALHOUND_S3

@@ -6992,26 +6992,69 @@ static void cliExec(char* line) {
     // Builds an ESB packet, GFSK-modulates it into bank 2, and self-verifies by
     // reading back + demodulating -- NON-RADIATING, no call-sign gate.
     //   iqesb [payload_hex]     e.g. iqesb DEADBEEF   (default payload DEADBEEF)
+    //   iqesb [payload_hex|-] [rate_kbps] [addr_hex]   ('-' = default payload)
     if (!strcmp(tok, "iqesb")) {
-        extern bool txS3EsbGenerate(const uint8_t*, int);
-        char* a = strtok(nullptr, " ");
-        uint8_t pl[32];
-        int pn = 0;
-        if (a) {
+        extern bool txS3EsbGenerate(const uint8_t*, int, int, const uint8_t*, int);
+        char* a = strtok(nullptr, " ");    // payload hex, or '-' for default
+        char* b = strtok(nullptr, " ");    // rate kbps (1000/2000)
+        char* c = strtok(nullptr, " ");    // address hex (3..5 bytes)
+        uint8_t pl[32]; int pn = 0;
+        if (a && strcmp(a, "-")) {
             for (char* p = a; p[0] && p[1] && pn < 32; p += 2) {
-                char t[3] = { p[0], p[1], 0 };
-                pl[pn++] = (uint8_t)strtoul(t, nullptr, 16);
+                char t[3] = { p[0], p[1], 0 }; pl[pn++] = (uint8_t)strtoul(t, nullptr, 16);
             }
-        } else {
-            static const uint8_t def[4] = { 0xDE, 0xAD, 0xBE, 0xEF };
-            memcpy(pl, def, 4); pn = 4;
+        } else { static const uint8_t def[4] = {0xDE,0xAD,0xBE,0xEF}; memcpy(pl, def, 4); pn = 4; }
+        int rate = b ? atoi(b) : 1000;
+        uint8_t ad[5]; int an = 0; const uint8_t* adp = nullptr;
+        if (c) {
+            for (char* p = c; p[0] && p[1] && an < 5; p += 2) {
+                char t[3] = { p[0], p[1], 0 }; ad[an++] = (uint8_t)strtoul(t, nullptr, 16);
+            }
+            adp = ad;
         }
         bool prevPause = g_rfProbePause;
-        g_rfProbePause = true;
-        vTaskDelay(pdMS_TO_TICKS(150));
-        bool ok = txS3EsbGenerate(pl, pn);
+        g_rfProbePause = true; vTaskDelay(pdMS_TO_TICKS(150));
+        bool ok = txS3EsbGenerate(pl, pn, rate, adp, an);
         g_rfProbePause = prevPause;
         Serial.println(ok ? "ok iqesb PASS" : "err iqesb: see log");
+        return;
+    }
+    // S3-only: KEYABLE ESB transmit (EMITS RF). Call-sign gated + band-clamped.
+    //   iqtxesb <lo_mhz> [payload_hex|-] [rate_kbps] [repeats]
+    if (!strcmp(tok, "iqtxesb")) {
+        extern bool txS3EsbTransmit(uint32_t, const uint8_t*, int, int, const uint8_t*, int, int);
+        extern bool espSdrReady();
+        char* a = strtok(nullptr, " ");
+        if (!a) { Serial.println("usage: iqtxesb <lo_mhz> [payload_hex|-] [rate_kbps] [repeats]"); return; }
+        if (!g_callsign[0]) { Serial.println("err set a call sign first (callsign <CALL>)"); return; }
+        if (!espSdrReady()) { Serial.println("err SDR/PHY not ready -- cannot key TX"); return; }
+        char* b = strtok(nullptr, " ");
+        char* c = strtok(nullptr, " ");
+        char* d = strtok(nullptr, " ");
+        uint32_t loHz = (uint32_t)(strtod(a, nullptr) * 1e6);
+        uint8_t pl[32]; int pn = 0;
+        if (b && strcmp(b, "-")) {
+            for (char* p = b; p[0] && p[1] && pn < 32; p += 2) {
+                char t[3] = { p[0], p[1], 0 }; pl[pn++] = (uint8_t)strtoul(t, nullptr, 16);
+            }
+        } else { static const uint8_t def[4] = {0xDE,0xAD,0xBE,0xEF}; memcpy(pl, def, 4); pn = 4; }
+        int rate = c ? atoi(c) : 1000;
+        int rep  = d ? atoi(d) : 8;
+        bool prevPause = g_rfProbePause;
+        g_rfProbePause = true; vTaskDelay(pdMS_TO_TICKS(150));
+        bool ok = txS3EsbTransmit(loHz, pl, pn, rate, nullptr, 5, rep);
+        g_rfProbePause = prevPause;
+        Serial.println(ok ? "ok iqtxesb done" : "err iqtxesb failed");
+        return;
+    }
+    // S3-only: NON-RADIATING cs8 replay self-test (Phase 2 groundwork).
+    if (!strcmp(tok, "iqreplay")) {
+        extern bool txS3Cs8SelfTest();
+        bool prevPause = g_rfProbePause;
+        g_rfProbePause = true; vTaskDelay(pdMS_TO_TICKS(150));
+        bool ok = txS3Cs8SelfTest();
+        g_rfProbePause = prevPause;
+        Serial.println(ok ? "ok iqreplay PASS" : "err iqreplay: see log");
         return;
     }
 #endif
