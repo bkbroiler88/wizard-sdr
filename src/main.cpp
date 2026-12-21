@@ -5771,6 +5771,15 @@ void setup() {
     Serial.println();
     Serial.println("[sh] Wizards SDR boot");
 
+#ifdef SIGNALHOUND_S3
+    // Reserve the DAC/RX dump bank (0x3FCD0000) out of the Arduino heap BEFORE
+    // any heavy allocation, so malloc can never hand it out. Fixes the open
+    // intermittent-reset bug on the RX side and makes the Phase-1 I/Q TX fills
+    // safe. Best-effort; never blocks boot. (src/tx_s3.cpp)
+    extern void txS3ReserveDumpBank();
+    txS3ReserveDumpBank();
+#endif
+
     // --- TFT ---
     tft.init();
     tft.setRotation(1);       // placeholder; will be re-applied from config
@@ -6899,6 +6908,110 @@ static void cliExec(char* line) {
         uint8_t  g  = b ? (uint8_t)atoi(b) : 127;
         if (txS3CarrierOn(hz, g)) Serial.println("ok tx_hz on");
         else                      Serial.println("err tx_hz failed");
+        return;
+    }
+    // S3-only: arbitrary-I/Q TX (Phase 1) -- play a complex tone out of the DAC
+    // playback engine. Proof shot: a single sideband (image suppressed) proves
+    // true 2-D I/Q, which the CW/polar path physically cannot do.
+    //   iqtx <lo_mhz> <off_khz> [ampl] [ms] [40|80]   e.g. iqtx 2350 5000
+    //   iqtx off | stop                               stop
+    //   iqtx                                          status
+    // Call-sign gated; band-clamped so LO +- |off| stays in 2320-2450 MHz.
+    if (!strcmp(tok, "iqtx")) {
+        extern bool     txS3IqToneBurst(uint32_t, int, int, uint32_t, bool);
+        extern void     txS3IqEnd();
+        extern bool     txS3IqIsOn();
+        extern uint32_t txS3MinHz();
+        extern uint32_t txS3MaxHz();
+        extern bool     espSdrReady();
+        char* a = strtok(nullptr, " ");
+        if (!a) {
+            Serial.printf("iqtx %s  (band %lu..%lu Hz)\n",
+                          txS3IqIsOn() ? "ON" : "off",
+                          (unsigned long)txS3MinHz(), (unsigned long)txS3MaxHz());
+            return;
+        }
+        if (!strcmp(a, "off") || !strcmp(a, "stop")) {
+            txS3IqEnd();
+            Serial.println("ok iqtx off");
+            return;
+        }
+        if (!g_callsign[0]) {
+            Serial.println("err set a call sign first (callsign <CALL>)");
+            return;
+        }
+        if (!espSdrReady()) {
+            Serial.println("err SDR/PHY not ready -- cannot key TX");
+            return;
+        }
+        char* b = strtok(nullptr, " ");
+        if (!b) {
+            Serial.println("usage: iqtx <lo_mhz> <off_khz> [ampl] [ms] [40|80]");
+            return;
+        }
+        char* c = strtok(nullptr, " ");
+        char* d = strtok(nullptr, " ");
+        char* e = strtok(nullptr, " ");
+        uint32_t loHz  = (uint32_t)(strtod(a, nullptr) * 1e6);
+        int      offHz = (int)(strtod(b, nullptr) * 1000.0);
+        int      ampl  = c ? atoi(c) : 180;
+        uint32_t ms    = d ? (uint32_t)strtoul(d, nullptr, 10) : 2000u;
+        bool     r80   = e ? (atoi(e) != 40) : true;
+        if (ms > 10000u) ms = 10000u;                 // cap a blocking TX at 10 s
+        // Pause the Core-0 RX producer first (same as iqcap/sdbench), so it is
+        // not driving the shared dump engine while we transmit.
+        bool prevPause = g_rfProbePause;
+        g_rfProbePause = true;
+        vTaskDelay(pdMS_TO_TICKS(150));               // let rfTask reach its paused branch
+        bool ok = txS3IqToneBurst(loHz, offHz, ampl, ms, r80);
+        g_rfProbePause = prevPause;
+        Serial.println(ok ? "ok iqtx done" : "err iqtx failed");
+        return;
+    }
+    // S3-only: NON-RADIATING datapath self-test. Fills bank 2 with a complex
+    // tone, reads it back bit-exact, and fires the DAC engine with the PA kept
+    // down -- proves the path is viable with NO emission, so no call-sign gate.
+    //   iqdry [off_khz] [ampl] [n]      (defaults 5000, 180, 16384)
+    if (!strcmp(tok, "iqdry")) {
+        extern bool txS3IqDryRun(int, int, unsigned);
+        char* a = strtok(nullptr, " ");
+        char* b = strtok(nullptr, " ");
+        char* c = strtok(nullptr, " ");
+        int      off = a ? (int)(strtod(a, nullptr) * 1000.0) : 5000;
+        int      amp = b ? atoi(b) : 180;
+        unsigned n   = c ? (unsigned)strtoul(c, nullptr, 10) : 16384u;
+        bool prevPause = g_rfProbePause;
+        g_rfProbePause = true;
+        vTaskDelay(pdMS_TO_TICKS(150));
+        bool ok = txS3IqDryRun(off, amp, n);
+        g_rfProbePause = prevPause;
+        Serial.println(ok ? "ok iqdry PASS" : "err iqdry: see log");
+        return;
+    }
+    // S3-only: GFSK / nRF Enhanced ShockBurst waveform generator (Phase 3).
+    // Builds an ESB packet, GFSK-modulates it into bank 2, and self-verifies by
+    // reading back + demodulating -- NON-RADIATING, no call-sign gate.
+    //   iqesb [payload_hex]     e.g. iqesb DEADBEEF   (default payload DEADBEEF)
+    if (!strcmp(tok, "iqesb")) {
+        extern bool txS3EsbGenerate(const uint8_t*, int);
+        char* a = strtok(nullptr, " ");
+        uint8_t pl[32];
+        int pn = 0;
+        if (a) {
+            for (char* p = a; p[0] && p[1] && pn < 32; p += 2) {
+                char t[3] = { p[0], p[1], 0 };
+                pl[pn++] = (uint8_t)strtoul(t, nullptr, 16);
+            }
+        } else {
+            static const uint8_t def[4] = { 0xDE, 0xAD, 0xBE, 0xEF };
+            memcpy(pl, def, 4); pn = 4;
+        }
+        bool prevPause = g_rfProbePause;
+        g_rfProbePause = true;
+        vTaskDelay(pdMS_TO_TICKS(150));
+        bool ok = txS3EsbGenerate(pl, pn);
+        g_rfProbePause = prevPause;
+        Serial.println(ok ? "ok iqesb PASS" : "err iqesb: see log");
         return;
     }
 #endif
